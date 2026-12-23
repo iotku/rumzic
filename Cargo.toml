@@ -49,3 +49,8 @@ unsafe_code = "deny"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# Keeps build directories small, and image decoding fast enough for tests
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
