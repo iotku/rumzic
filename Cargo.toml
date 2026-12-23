@@ -11,7 +11,6 @@ publish = false
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.23"
-bytes = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -27,7 +26,6 @@ rustix = { version = "1", features = ["process"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"] }
 rustls-native-certs = "0.8"
 serde_json = "1"
-sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -39,6 +37,7 @@ url = "2.5"
 walkdir = "2"
 
 [dev-dependencies]
+sha1 = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 tempfile = "3"
 tokio = { version = "1.54", features = ["test-util"] }

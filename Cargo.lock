@@ -1555,7 +1555,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
- "bytes",
  "clap",
  "dotenvy",
  "futures-util",

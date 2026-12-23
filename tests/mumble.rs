@@ -1,6 +1,5 @@
 //! Tests `rumzic::mumble` with a real server: `tests/server.sh start`, then `cargo test --test mumble -- --ignored`
 
-#[allow(clippy::precedence, clippy::chunks_exact_to_as_chunks)]
 mod support;
 
 use std::path::Path;
