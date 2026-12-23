@@ -1,0 +1,187 @@
+//! Runs ffmpeg and yt-dlp.
+
+use std::io::{self, ErrorKind};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+use tracing::warn;
+
+use crate::types::UserError;
+
+const STDERR_TAIL_BYTES: usize = 1000;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Where encoded audio comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    File(String),
+    /// A program which writes to its standard output
+    Command {
+        program: String,
+        args: Vec<String>,
+    },
+}
+
+/// Starts the processes for a source, ffmpeg is the last one. Returns them and ffmpeg's output.
+pub fn spawn(source: &Source) -> Result<(Vec<Process>, ChildStdout), UserError> {
+    let mut processes = Vec::new();
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    match source {
+        Source::File(path) => {
+            // The prefix keeps names from being taken as options or other protocols. The whitelist keeps playlists
+            // from accessing the network.
+            ffmpeg.args(["-protocol_whitelist", "file", "-i"]);
+            ffmpeg.arg(format!("file:{path}"));
+            ffmpeg.stdin(Stdio::null());
+        }
+        Source::Command { program, args } => {
+            let (reader, writer) =
+                io::pipe().map_err(|err| UserError::new(format!("Couldn't create a pipe: {err}")))?;
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::null()).stdout(writer);
+            processes.push(Process::spawn(command, program)?);
+            // Downloads are untrusted, and could be playlists which refer to local files or internal servers. This has
+            // to be `pipe:0`, as recent versions use a different protocol for `-`.
+            ffmpeg.args(["-protocol_whitelist", "pipe", "-i", "pipe:0"]);
+            ffmpeg.stdin(reader);
+        }
+    }
+    ffmpeg.args(["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]);
+    ffmpeg.stdout(Stdio::piped());
+    let mut ffmpeg = Process::spawn(ffmpeg, "ffmpeg")?;
+    let stdout = ffmpeg.child.stdout.take();
+    processes.push(ffmpeg);
+    let stdout = stdout.ok_or_else(|| UserError::new("ffmpeg has no output"))?;
+    Ok((processes, stdout))
+}
+
+/// A process and all of its descendants, which are killed when this is dropped.
+pub struct Process {
+    name: String,
+    child: Child,
+    /// None once it has been reaped, since then the ID may belong to something else
+    group: Option<Pid>,
+    /// Whether it ended without being killed by us
+    exited: bool,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: JoinHandle<()>,
+}
+
+impl Process {
+    /// Consumes the command, as that holds our copies of the pipes. Each end has to be closed for the other process to
+    /// notice when its peer is gone.
+    fn spawn(mut command: Command, name: &str) -> Result<Self, UserError> {
+        command.stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
+        let mut child = command.spawn().map_err(|err| match err.kind() {
+            ErrorKind::NotFound => UserError::new(format!("{name} is not installed")),
+            _ => UserError::new(format!("Couldn't start {name}: {err}")),
+        })?;
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let pipe = child.stderr.take();
+        let tail = stderr.clone();
+        let stderr_reader = tokio::spawn(async move {
+            if let Some(pipe) = pipe {
+                read_tail(pipe, &tail).await;
+            }
+        });
+        Ok(Self {
+            name: name.to_owned(),
+            group: child.id().and_then(|id| Pid::from_raw(id as i32)),
+            child,
+            exited: false,
+            stderr,
+            stderr_reader,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn id(&self) -> Option<Pid> {
+        self.group
+    }
+
+    /// Waits until the process ends by itself. It's not reaped yet, which keeps its ID reserved so that `kill` can't
+    /// hit an unrelated process group.
+    pub async fn wait_for_exit(&mut self) {
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        while let Some(pid) = self.group
+            && !self.exited
+        {
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(None) | Err(rustix::io::Errno::INTR) => sleep(POLL_INTERVAL).await,
+                Ok(Some(_)) => self.exited = true,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Kills the process if it's still running, and everything it started.
+    pub fn kill(&self) {
+        if let Some(group) = self.group {
+            // Fails if everything has ended already
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+
+    /// Reaps the process after it has been killed. Returns why it failed if it did so by itself.
+    pub async fn reap(&mut self) -> Option<String> {
+        let status = match timeout(Duration::from_secs(5), self.child.wait()).await {
+            Ok(Ok(status)) => {
+                self.group = None;
+                Some(status)
+            }
+            Ok(Err(err)) => {
+                warn!("Couldn't wait for {}: {err}", self.name);
+                None
+            }
+            // Tokio continues to wait for it in the background
+            Err(_) => {
+                warn!("{} doesn't end after being killed", self.name);
+                None
+            }
+        };
+        // The pipe might have been inherited by a daemon, so it isn't necessarily closed
+        let _ = timeout(Duration::from_millis(200), &mut self.stderr_reader).await;
+        let status = status.filter(|status| self.exited && !status.success())?;
+        Some(match self.stderr() {
+            stderr if stderr.is_empty() => format!("{} failed ({status})", self.name),
+            stderr => format!("{} failed ({status}): {stderr}", self.name),
+        })
+    }
+
+    /// The last output as a single line, which may be empty.
+    pub fn stderr(&self) -> String {
+        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = String::from_utf8_lossy(&tail);
+        let lines = text.split(['\n', '\r']).map(str::trim).filter(|line| !line.is_empty());
+        let line = lines.collect::<Vec<_>>().join(" | ");
+        line.chars().filter(|c| !c.is_control()).collect()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.kill();
+        self.stderr_reader.abort();
+    }
+}
+
+async fn read_tail(mut pipe: impl AsyncRead + Unpin, tail: &Mutex<Vec<u8>>) {
+    let mut buffer = [0; 1024];
+    while let Ok(length @ 1..) = pipe.read(&mut buffer).await {
+        let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.extend_from_slice(&buffer[..length]);
+        let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+        tail.drain(..excess);
+    }
+}
