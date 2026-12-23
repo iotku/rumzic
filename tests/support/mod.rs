@@ -109,7 +109,7 @@ impl TestClient {
         let sink = Arc::new(Mutex::new(sink));
 
         let mut version = msgs::Version::new();
-        version.set_version_v1(1 << 16 | 4 << 8 | 287 % 256);
+        version.set_version_v1(0x0001_0400);
         version.set_release("rumzic test".into());
         let mut auth = msgs::Authenticate::new();
         auth.set_username(name.into());
@@ -322,7 +322,7 @@ pub fn decode<'a>(packets: impl IntoIterator<Item = &'a Voice>) -> Vec<i16> {
 /// Relative strength of `frequency` in one channel (0 = left, 1 = right), about 1.0 for a full scale sine.
 pub fn tone(pcm: &[i16], channel: usize, frequency: f64) -> f64 {
     let (mut re, mut im, mut n) = (0.0, 0.0, 0.0);
-    for (i, frame) in pcm.chunks_exact(2).enumerate() {
+    for (i, frame) in pcm.as_chunks::<2>().0.iter().enumerate() {
         let angle = std::f64::consts::TAU * frequency * i as f64 / 48000.0;
         let sample = f64::from(frame[channel]) / 32768.0;
         re += sample * angle.cos();
