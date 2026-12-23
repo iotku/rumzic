@@ -21,6 +21,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub async fn first_line(program: &Path, args: &[&str], limit: Duration) -> anyhow::Result<String> {
     let mut child = Command::new(program)
         .args(args)
+        .env_remove("MUMZIC_PASSWORD") // none of its business
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

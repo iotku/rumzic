@@ -4,7 +4,7 @@
 //! WAL mode, SQLite first gets to finish that. The leftover `-journal` or `-wal` would otherwise be applied to the new
 //! database and destroy it, and there is no way to replace two files atomically.
 
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
@@ -108,11 +108,30 @@ pub struct Row {
     pub path: Vec<u8>,
 }
 
+/// Changes whenever a file is written to or replaced
+#[derive(Debug, PartialEq, Eq)]
+struct Version {
+    file: (u64, u64),
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl Version {
+    fn new(metadata: &Metadata) -> Self {
+        Self {
+            file: (metadata.dev(), metadata.ino()),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+        }
+    }
+}
+
 /// A temporary copy of the database, or a new one
 pub struct Working {
     connection: Option<Connection>,
     path: PathBuf,
-    is_new: bool,
+    /// None if there was no database
+    original: Option<Version>,
     had_index: bool,
 }
 
@@ -122,10 +141,10 @@ impl Working {
         // Left by a scan which was killed. Nobody else uses it, as we have the lock.
         remove_with_siblings(&path)?;
 
-        let is_new = match fs::metadata(&location.path) {
-            Ok(metadata) if metadata.is_file() => false,
+        let original = match fs::metadata(&location.path) {
+            Ok(metadata) if metadata.is_file() => Some(Version::new(&metadata)),
             Ok(_) => bail!("the database {} is not a file", location.path.display()),
-            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot open the database {}", location.path.display()));
             }
@@ -141,16 +160,18 @@ impl Working {
         let mut working = Self {
             connection: None,
             path,
-            is_new,
+            original,
             had_index: false,
         };
 
         let mut connection = open(&working.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if is_new {
+        if working.original.is_none() {
             connection.execute_batch(schema::CREATE)?;
         } else {
             copy(&location.path, &mut connection)
                 .with_context(|| format!("cannot use the database {}", location.path.display()))?;
+            // Copying may have finished what a crashed program was writing
+            working.original = Some(Version::new(&fs::metadata(&location.path)?));
         }
         // It doesn't matter if this file is damaged by a crash, and is synced before it's used
         connection.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;")?;
@@ -189,7 +210,7 @@ impl Working {
 
     /// Whether the database is worth publishing even if no track was added or removed
     pub fn schema_changed(&self) -> bool {
-        self.is_new || !self.had_index
+        self.original.is_none() || !self.had_index
     }
 
     /// Puts it in place of the original
@@ -222,8 +243,8 @@ impl Working {
             remove_siblings(&location.path)?;
         }
         ensure!(
-            !has_siblings(&location.path),
-            "another program is writing to {}, so it was not changed",
+            !has_siblings(&location.path) && original.as_ref().map(Version::new) == self.original,
+            "another program has changed {}, so it was left as it is. Please scan again",
             location.path.display()
         );
         fs::rename(&self.path, &location.path)

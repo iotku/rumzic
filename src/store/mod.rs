@@ -272,9 +272,18 @@ fn write_new(path: &Path, content: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Empty if there is no saved playlist.
+/// Empty if there is no saved playlist. One which can't be used is renamed, as it would be overwritten later.
 pub fn load_playlist(dir: &Path, hostname: &str) -> anyhow::Result<Vec<Track>> {
-    try_load_playlist(dir, hostname).context("loading playlist")
+    let result = try_load_playlist(dir, hostname).context("loading playlist");
+    if result.is_err()
+        && let Ok(path) = playlist_path(dir, hostname)
+    {
+        let kept = dir.join(PLAYLISTS).join(format!("{hostname}.damaged"));
+        if let Err(error) = fs::rename(&path, &kept) {
+            warn!("could not rename {} to {}: {error}", path.display(), kept.display());
+        }
+    }
+    result
 }
 
 fn try_load_playlist(dir: &Path, hostname: &str) -> anyhow::Result<Vec<Track>> {

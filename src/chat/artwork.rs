@@ -22,7 +22,7 @@ const MIN_QUALITY: u8 = 30;
 const MAX_QUALITY: u8 = 80;
 
 const MAX_FILE_SIZE: u64 = 20 * 1024 * 1024;
-const MAX_PIXELS: u64 = 4096 * 4096;
+const MAX_PIXELS: u64 = 6000 * 6000;
 
 const IMG_START: &str = "<img src=\"data:image/jpeg;base64,";
 const IMG_END: &str = "\" />";

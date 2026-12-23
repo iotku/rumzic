@@ -6,6 +6,8 @@ services:
     restart: on-failure # but not after being kicked or banned
     env_file:
       - .env # copy from .env-example with server info
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
       - config:/config # config.db and playlists
     #  Local files: `mkdir library` BEFORE uncommenting these, otherwise Docker creates it owned by root

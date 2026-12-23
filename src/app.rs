@@ -23,6 +23,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Sessions shorter than this don't reset the backoff
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const LIBRARY_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// In characters, as embedded images are large
+const MAX_LOGGED_MESSAGE: usize = 500;
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Artwork doesn't get any better beyond this
 const MAX_ANNOUNCEMENT: usize = 30_000;
 
@@ -37,7 +41,7 @@ pub struct Options {
 /// Runs the bot until it's told to stop, kicked or banned. Anything else is an error.
 pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut signals = Signals::new()?;
-    let (bot, mut events) = tokio::task::spawn_blocking({
+    let (mut bot, mut events) = tokio::task::spawn_blocking({
         let runtime = tokio::runtime::Handle::current();
         move || {
             let _guard = runtime.enter();
@@ -48,15 +52,50 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
 
     let library = bot.library.clone();
     let watcher = tokio::spawn(async move { library.watch(LIBRARY_POLL_INTERVAL).await });
+    let autosave = tokio::spawn(autosave(
+        bot.player.clone(),
+        bot.client.clone(),
+        bot.data_dir.clone(),
+        bot.hostname.clone(),
+    ));
     let result = bot.stay_connected(&mut events, &mut signals).await;
     watcher.abort();
-    bot.save().await;
+    autosave.abort();
+    // Must not write any older state once we've saved the final one
+    let _ = autosave.await;
+    tokio::select! {
+        () = bot.shutdown() => {}
+        () = tokio::time::sleep(SHUTDOWN_TIMEOUT) => tracing::error!("Shutdown: timed out"),
+        () = signals.recv() => tracing::warn!("Shutdown: interrupted"),
+    }
     result
+}
+
+/// Saves the queue regularly, so it isn't lost when the bot is killed.
+async fn autosave(player: Player, client: Client, data_dir: PathBuf, hostname: String) {
+    let mut saved = None;
+    loop {
+        tokio::time::sleep(AUTOSAVE_INTERVAL).await;
+        if client.last_channel_path().is_none() {
+            continue;
+        }
+        let tracks: Vec<_> = player.remaining().await.into_iter().map(|item| item.track).collect();
+        if saved.as_ref() == Some(&tracks) {
+            continue;
+        }
+        // Unlike `spawn_blocking` this can't continue after the task has ended
+        match tokio::task::block_in_place(|| store::save_playlist(&data_dir, &hostname, &tracks)) {
+            Ok(()) => saved = Some(tracks),
+            Err(error) => tracing::error!("{error:#}"),
+        }
+    }
 }
 
 struct Signals {
     interrupt: Signal,
     terminate: Signal,
+    /// The terminal was closed
+    hangup: Signal,
 }
 
 impl Signals {
@@ -64,6 +103,7 @@ impl Signals {
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
         })
     }
 
@@ -71,6 +111,7 @@ impl Signals {
         tokio::select! {
             _ = self.interrupt.recv() => {}
             _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
         }
         tracing::info!("Received shutdown signal");
     }
@@ -121,7 +162,7 @@ impl Bot {
             player: player.clone(),
             library: library.clone(),
             lookup: lookup.clone(),
-            store,
+            store: Arc::new(store),
             config: Mutex::new(config),
         });
         let dispatcher = Dispatcher::new(
@@ -161,7 +202,8 @@ impl Bot {
                     // Events come first, so none are left once the session has ended
                     biased;
                     _ = signals.recv() => {
-                        self.player.disconnected().await;
+                        // Also updates the comment
+                        let _ = tokio::time::timeout(Duration::from_secs(3), self.player.stop()).await;
                         self.client.disconnect().await;
                         let _ = tokio::time::timeout(Duration::from_secs(3), &mut session).await;
                         return Ok(());
@@ -218,15 +260,21 @@ impl Bot {
                 private,
             } => {
                 let kind = if private { "DMSG" } else { "CMSG" };
-                tracing::info!("{kind} {sender:?}: {message:?}");
+                let start: String = message.chars().take(MAX_LOGGED_MESSAGE).collect();
+                tracing::debug!("{kind} {sender:?}: {start:?}");
                 self.dispatcher.dispatch(&sender, &message, private);
             }
         }
     }
 
     /// Stops playback and writes everything needed to continue after a restart to disk.
-    async fn save(&self) {
+    async fn shutdown(&mut self) {
+        self.dispatcher.shutdown().await;
         let tracks = self.player.shutdown().await;
+        // Nothing has changed if we've never been connected, and the address may just have been wrong
+        if self.client.last_channel_path().is_none() {
+            return;
+        }
         if let Err(error) = store::save_playlist(&self.data_dir, &self.hostname, &tracks) {
             tracing::error!("Shutdown: {error:#}");
         }
@@ -284,7 +332,7 @@ struct Settings {
     player: Player,
     library: Library,
     lookup: Arc<YtDlp>,
-    store: ConfigStore,
+    store: Arc<ConfigStore>,
     config: Mutex<Config>,
 }
 
@@ -301,26 +349,38 @@ impl Settings {
 impl Admin for Settings {
     async fn save_config(&self) -> Result<(), UserError> {
         let volume = self.player.volume().await;
-        let mut config = self.config.lock().unwrap();
-        config.volume = volume;
-        if let Some(path) = self.client.last_channel_path() {
-            config.set_channel_path(&path);
-        }
-        self.store.save(&config).map_err(|error| {
+        let config = {
+            let mut config = self.config.lock().unwrap();
+            config.volume = volume;
+            if let Some(path) = self.client.last_channel_path() {
+                config.set_channel_path(&path);
+            }
+            config.clone()
+        };
+        let store = self.store.clone();
+        let result = tokio::task::spawn_blocking(move || store.save(&config)).await;
+        result.map_err(Into::into).flatten().map_err(|error| {
             tracing::error!("Saving configuration: {error:#}");
             UserError::new("the configuration could not be saved")
         })
     }
 
     async fn reload(&self) -> Result<String, UserError> {
-        self.lookup.reload()?;
+        let whitelist = match self.lookup.reload() {
+            Ok(_) => "Reloaded whitelist.".into(),
+            Err(error) => format!("Keeping the previous whitelist: {error}."),
+        };
         let library = self.library.clone();
         let tracks = tokio::task::spawn_blocking(move || library.reload())
             .await
             .map_err(|_| UserError::new("could not load the local tracks"))?;
         Ok(match tracks {
-            Ok(count) => format!("Reloaded whitelist and {count} local tracks."),
-            Err(error) => format!("Reloaded whitelist. Local tracks are unchanged: {error}"),
+            Ok(count) => format!("{whitelist} Loaded {count} local tracks."),
+            Err(error) => {
+                // Contains paths, which are of no concern to users
+                tracing::error!("Reloading local tracks: {error}");
+                format!("{whitelist} Local tracks could not be loaded and are unchanged.")
+            }
         })
     }
 }

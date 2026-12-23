@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use tracing::{debug, info, warn};
 
 use self::outbox::{Message, Outbox};
@@ -195,6 +195,8 @@ struct Inner {
     state: State,
     outbox: Outbox,
     voice: VoiceQueue,
+    /// When the oldest one was sent
+    unanswered_ping: Option<Instant>,
     move_to: Option<ChannelId>,
     /// Outdated while connected, unless there is a `hold`
     last_path: Option<Vec<String>>,
@@ -210,6 +212,7 @@ impl Inner {
         self.state = State::default();
         self.outbox.clear();
         self.voice.clear();
+        self.unanswered_ping = None;
         self.move_to = None;
     }
 

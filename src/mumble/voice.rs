@@ -18,8 +18,8 @@ const VERSION_V1: u32 = 1 << 16 | 4 << 8;
 /// Servers discard voice packets which are larger than this
 const MAX_PACKET: usize = 1024;
 
-/// One second of 20ms packets. If the connection can't keep up for longer than that, more buffering won't help.
-const QUEUE_SIZE: usize = 50;
+/// Half a second of 20ms packets. If the connection can't keep up for longer than that, more buffering won't help.
+const QUEUE_SIZE: usize = 25;
 
 pub(super) fn version() -> msgs::Version {
     let mut version = msgs::Version::new();
@@ -91,11 +91,8 @@ impl VoiceQueue {
             if !std::mem::replace(&mut self.overflowed, true) {
                 warn!("the connection can't keep up, dropping audio");
             }
-            if !last {
-                return;
-            }
-            // Without the end marker clients would show the bot as talking, so it replaces some other packet
-            match self.packets.iter().rposition(|packet| !packet.last) {
+            // Old audio is the least useful. Without the end markers clients would show the bot as talking though.
+            match self.packets.iter().position(|packet| !packet.last) {
                 Some(index) => self.packets.remove(index),
                 None => return,
             };
@@ -186,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn full_queue_drops_audio_but_not_the_end() {
+    fn full_queue_drops_the_oldest_audio_but_not_the_end() {
         let mut queue = VoiceQueue::default();
         for _ in 0..QUEUE_SIZE + 10 {
             queue.push(vec![1], LENGTH, false);
@@ -194,7 +191,7 @@ mod tests {
         queue.push(vec![2], LENGTH, true);
         let packets: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
         assert_eq!(packets.len(), QUEUE_SIZE);
-        assert_eq!(packets[0].sequence, 0);
+        assert_eq!(packets[0].sequence, 11 * 2);
         let last = packets.last().unwrap();
         assert!(last.last && last.opus == [2]);
         assert_eq!(last.sequence, (QUEUE_SIZE as u64 + 10) * 2);

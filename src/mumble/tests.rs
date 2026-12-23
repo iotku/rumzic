@@ -277,7 +277,7 @@ async fn silent_servers_are_given_up() {
     let mut server = FakeServer::login(&client, &mut events).await;
     let start = Instant::now();
     assert!(matches!((&mut server.session).await.unwrap(), Disconnect::Lost(_)));
-    assert_eq!(start.elapsed().as_secs(), 45);
+    assert_eq!(start.elapsed().as_secs(), 20);
     let mut pings = 0;
     while let Some(Ok(packet)) = server.connection.next().await {
         pings += u32::from(packet.id == msgs::id::Ping);

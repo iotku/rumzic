@@ -16,7 +16,8 @@ dotenvy = "0.15"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 html-escape = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-lofty = "0.26"
+# Its default feature decompresses ID3v2 frames without a limit, so a small file could use up all memory
+lofty = { version = "0.26", default-features = false }
 mumble-protocol-2x = { version = "0.6", default-features = false, features = ["tokio-codec"] }
 opus = "0.4"
 regex = "1"

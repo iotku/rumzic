@@ -79,12 +79,13 @@ Options are read from flags, the environment, or a `.env` file in the current di
 | `--insecure`    | `MUMZIC_INSECURE`    | `false`             | Accept any server certificate |
 | `--cert-sha256` | `MUMZIC_CERT_SHA256` |                     | Accept only the server certificate with this fingerprint |
 | `--data-dir`    | `MUMZIC_DATA_DIR`    | `.`                 | Where `config.db` and `playlists/` are kept (Docker: `/config`) |
-| `--media-db`    | `MUMZIC_MEDIA_DB`    | from `config.db`, normally `./media.db` | [Local music](#local-music) (Docker: `/library/media.db`) |
+| `--media-db`    | `MUMZIC_MEDIA_DB`    | from `config.db`, normally `./media.db` | [Local music](#local-music), also used by `rumzic scan` (Docker: `/library/media.db`) |
 | `--whitelist`   | `MUMZIC_WHITELIST`   | `whitelist.txt`     | [Allowed URLs](#allowed-urls) |
 |                 | `RUST_LOG`           | `info`              | Log level, e.g. `debug` |
 
 The bot reconnects by itself when it loses the connection, and continues with the interrupted track. It exits with status 0 when
-it's stopped, kicked or banned, and with status 1 after errors such as a wrong password. With systemd use `Restart=on-failure`,
+it's stopped, kicked or banned, and with status 1 after errors such as a wrong password. The queue is saved when it
+stops, and every 30 seconds in case it's killed. With systemd use `Restart=on-failure`,
 so it doesn't rejoin after being kicked.
 
 ### Allowed URLs
@@ -95,6 +96,11 @@ Start with a copy of the example, which allows YouTube and SoundCloud:
 ```bash
 cp whitelist-example.txt whitelist.txt
 ```
+
+Write them the way browsers copy them, so `%C3%A4` instead of `ä`, and `xn--` names for international domains.
+
+An entry trusts the whole site, including wherever it redirects to. Those limited to a channel or video are a best effort,
+as yt-dlp decides by itself what a URL refers to.
 
 Docker uses the example if there is no `whitelist.txt` while building the image. Use the `reload` command after changing the file
 when running outside of Docker, or rebuild the image otherwise.
@@ -132,8 +138,9 @@ rumzic scan --db library/media.db --trim "$HOME/Music" --prefix /music "$HOME/Mu
 ## Migrating from mumzic
 
 - Flags now start with two dashes, e.g. `--server` instead of `-server`. The variables in `.env` still work.
+- The default username is `rumzic` instead of `gumble-bot`.
 - Server certificates are verified. mumzic's `docker-compose.yml` used `-insecure`, see [Server certificates](#server-certificates).
-- `config.db`, `playlists/`, `whitelist.txt` and `media.db` are compatible, just copy them.
+- `config.db`, `playlists/`, `whitelist.txt` and `media.db` are compatible, just copy them. Tracks whose paths aren't valid UTF-8 are ignored.
 - `rumzic scan` replaces genMusicSQLiteDB. Its files still work, but it changes them in place, so avoid running it while the bot is
   using them.
 - Docker: mount the directory containing `media.db` instead of the file, and music at the same path as before (`/app/Music`) unless

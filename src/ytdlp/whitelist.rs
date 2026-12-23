@@ -27,10 +27,12 @@ impl Whitelist {
 
     /// Loads the file, keeping the previous entries if that fails. Returns the number of entries.
     pub fn reload(&self) -> Result<usize, UserError> {
-        let text = std::fs::read_to_string(&self.path).map_err(|error| {
+        let content = std::fs::read(&self.path).map_err(|error| {
             tracing::error!("failed to load whitelist {}: {error}", self.path.display());
-            UserError::new("Failed to load the whitelist")
+            UserError::new("the whitelist could not be loaded")
         })?;
+        // Comments may be in some other encoding, which shouldn't disable everything
+        let text = String::from_utf8_lossy(&content);
 
         let entries: Arc<[HttpUrl]> = parse_entries(&text).into();
         let count = entries.len();
@@ -109,7 +111,11 @@ impl HttpUrl {
             _ => authority,
         };
 
-        let uri = uri.split('#').next().unwrap_or_default();
+        let (uri, fragment) = uri.split_once('#').unwrap_or((uri, ""));
+        // For YouTube yt-dlp takes what follows #/ as the actual address
+        if fragment.contains('/') {
+            return Err("fragment must not contain slashes");
+        }
         check_path(uri.split('?').next().unwrap_or_default())?;
 
         let url = Url::parse(raw).map_err(|_| "invalid URL")?;
@@ -131,7 +137,22 @@ impl HttpUrl {
             && self.host == target.host
             && self.port == target.port
             && has_uri_prefix(&target.uri, &self.uri)
+            && !(self.is_specific_path() && selects_video(&target.uri))
     }
+
+    /// Whether this is about a channel or similar, rather than the whole site or its videos in general.
+    fn is_specific_path(&self) -> bool {
+        !matches!(self.uri.as_str(), "/" | "/watch" | "/playlist") && !self.uri.contains('?')
+    }
+}
+
+/// Whether the query has parameters which let yt-dlp play some YouTube video, no matter what the path is.
+fn selects_video(uri: &str) -> bool {
+    let query = uri.split_once('?').map_or("", |(_, query)| query);
+    query.split(['&', ';']).any(|parameter| {
+        let name = parameter.split('=').next().unwrap_or_default();
+        matches!(percent_decode(name.as_bytes()).as_slice(), b"v" | b"list")
+    })
 }
 
 /// Refuses paths which could lead out of the directory they seem to be in.
@@ -314,6 +335,29 @@ https://good.com/../ # comment
     }
 
     #[test]
+    fn restricted_entries_do_not_allow_other_videos() {
+        check(
+            "https://www.youtube.com/@allowed\nhttps://www.youtube.com/watch?v=ALLOWEDvid1\nhttps://youtube.com/watch",
+            &[
+                ("https://www.youtube.com/@allowed", true),
+                ("https://www.youtube.com/@allowed/videos?si=x", true),
+                ("https://www.youtube.com/@allowed#/watch?v=OTHERvideo1", false),
+                (
+                    "https://www.youtube.com/@allowed?v=OTHERvideo1&list=PLaaaaaaaaaaaaaa",
+                    false,
+                ),
+                ("https://www.youtube.com/@allowed/videos?x&%76=OTHERvideo1", false),
+                ("https://www.youtube.com/watch?v=ALLOWEDvid1#t=10", true),
+                (
+                    "https://www.youtube.com/watch?v=ALLOWEDvid1#/watch?v=OTHERvideo1",
+                    false,
+                ),
+                ("https://youtube.com/watch?v=dQw4w9WgXcQ", true),
+            ],
+        );
+    }
+
+    #[test]
     fn traversal() {
         let refused = [
             "https://soundcloud.com/artist/../other",
@@ -353,10 +397,20 @@ https://good.com/../ # comment
     }
 
     #[test]
+    fn other_encodings_only_affect_their_line() {
+        let (_dir, whitelist) = load("");
+        std::fs::write(
+            &whitelist.path,
+            b"# f\xfcr Musik\nhttps://youtu.be/\nhttps://example.com/\xfc/\n",
+        )
+        .unwrap();
+        whitelist.reload().unwrap();
+        assert!(whitelist.allows("https://youtu.be/dQw4w9WgXcQ"));
+    }
+
+    #[test]
     fn failed_reload_keeps_entries() {
         let (_dir, whitelist) = load(EXAMPLE);
-        std::fs::write(&whitelist.path, b"https://evil.com/\n\xff").unwrap();
-        assert!(whitelist.reload().is_err());
         std::fs::remove_file(&whitelist.path).unwrap();
         assert!(whitelist.reload().is_err());
         assert!(whitelist.allows("https://youtu.be/x"));

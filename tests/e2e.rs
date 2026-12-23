@@ -85,14 +85,22 @@ impl Drop for Bot {
 impl Bot {
     /// Starts the bot in `dir`, which is prepared by `environment`.
     fn start(server: &Server, dir: &Path, password: &str) -> Bot {
+        Self::start_at(&server.address, dir, password)
+    }
+
+    fn start_at(address: &str, dir: &Path, password: &str) -> Bot {
         let log = std::fs::File::options()
             .create(true)
             .append(true)
             .open(dir.join("log"))
             .unwrap();
+        Self::start_with_log(address, dir, password, log.into())
+    }
+
+    fn start_with_log(address: &str, dir: &Path, password: &str, log: Stdio) -> Bot {
         let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
         let process = Command::new(env!("CARGO_BIN_EXE_rumzic"))
-            .args(["--server", &server.address, "--username", BOT, "--insecure"])
+            .args(["--server", address, "--username", BOT, "--insecure"])
             .env("MUMZIC_PASSWORD", password)
             .env("PATH", path)
             .env("RUST_LOG", "rumzic=debug")
@@ -191,6 +199,7 @@ fn environment() -> tempfile::TempDir {
             r#"#!/bin/sh
 for last; do :; done
 case " $* " in
+*slowsearch*) exec sleep 54321 ;;
 *" -e "*) echo "Title of $last" ;;
 *" --get-id "*|*" --print "*|*" id "*) echo dQw4w9WgXcQ ;;
 *" --get-thumbnail "*) exit 1 ;;
@@ -461,4 +470,118 @@ async fn reconnects() {
     })
     .await;
     assert_eq!(bot.children().len(), 1, "{:?}", bot.children());
+}
+
+fn saved_tracks(dir: &Path, address: &str) -> usize {
+    let content = std::fs::read_to_string(dir.join("playlists").join(address)).unwrap();
+    serde_json::from_str::<Vec<(String, String)>>(&content).unwrap().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn closing_the_terminal_saves_and_cleans_up() {
+    let server = Server::start(64796).await;
+    let dir = environment();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut bot = Bot::start_with_log(&server.address, dir.path(), PASSWORD, writer.into());
+    let (user, session) = meet(&server).await;
+    drop(reader); // so logging fails from now on
+    user.tell(session, "playnext 1").await;
+    expect_text(&user, "Added: Tester - Short").await;
+    user.tell(session, "playnext 2").await;
+    expect_text(&user, "Added: Tester - Long").await;
+
+    user.tell(session, "play slowsearch").await;
+    let lookup = || {
+        let output = Command::new("pgrep").args(["-f", "sleep 54321"]).output().unwrap();
+        !output.stdout.is_empty()
+    };
+    let start = Instant::now();
+    while !lookup() {
+        assert!(start.elapsed() < Duration::from_secs(5), "lookup didn't start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bot.signal("-HUP");
+    assert!(bot.exit().await.success());
+    assert!(!lookup(), "yt-dlp was left behind");
+    assert_eq!(saved_tracks(dir.path(), &server.address), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn queue_survives_being_killed() {
+    let server = Server::start(64797).await;
+    let dir = environment();
+    let mut bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, _) = meet(&server).await;
+    user.say("!playnext 1").await;
+    expect_text(&user, "Added: Tester - Short").await;
+    tokio::time::sleep(Duration::from_secs(32)).await;
+    bot.signal("-KILL");
+    bot.exit().await;
+    assert_eq!(saved_tracks(dir.path(), &server.address), 1);
+}
+
+/// Forwards connections, and can be frozen
+async fn proxy(target: String, frozen: tokio::sync::watch::Receiver<bool>) -> String {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(8).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(&target).await.unwrap();
+            let (client, server) = (client.into_split(), server.into_split());
+            tokio::spawn(forward(client.0, server.1, frozen.clone()));
+            tokio::spawn(forward(server.0, client.1, frozen.clone()));
+        }
+    });
+    address
+}
+
+async fn forward(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut frozen: tokio::sync::watch::Receiver<bool>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buffer = [0; 4096];
+    loop {
+        if frozen.wait_for(|frozen| !frozen).await.is_err() {
+            return;
+        }
+        match from.read(&mut buffer).await {
+            Ok(length) if length > 0 && to.write_all(&buffer[..length]).await.is_ok() => {}
+            _ => return,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn no_flood_of_old_audio_after_a_stall() {
+    let server = Server::start(64798).await;
+    let dir = environment();
+    let (freeze, frozen) = tokio::sync::watch::channel(false);
+    let address = proxy(server.address.clone(), frozen).await;
+    let _bot = Bot::start_at(&address, dir.path(), PASSWORD);
+    let (user, _) = meet(&server).await;
+    user.say("!play 2").await;
+    user.wait("audio", |state| state.voice.len() > 100).await;
+
+    freeze.send(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    user.clear();
+    freeze.send(false).unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let voice = user.state.lock().unwrap().voice.clone();
+    let start = voice[0].at;
+    let within = |seconds| voice.iter().filter(|voice| voice.at - start < seconds).count();
+    // One second of packets is 50. It takes up to two to notice, half of one is queued, and new ones arrive too.
+    let burst = within(Duration::from_millis(500));
+    assert!(burst < 170, "{burst} packets at once");
+    let gap = voice.windows(2).map(|w| w[1].at - w[0].at).max().unwrap();
+    println!("burst: {burst}, gap: {gap:?}");
+    assert!(gap < Duration::from_secs(1), "gap of {gap:?}");
 }

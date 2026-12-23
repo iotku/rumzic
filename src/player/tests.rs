@@ -740,7 +740,7 @@ async fn reconnecting_without_playback() {
     let h = Harness::with_queue("a");
     h.player.reconnected().await;
     expect!(h, "", false);
-    assert_eq!(h.comment(), "");
+    assert_eq!(h.comment(), "Not Playing.");
     h.player.disconnected().await;
     h.player.reconnected().await;
     expect!(h, "", false);

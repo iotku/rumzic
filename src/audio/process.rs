@@ -32,6 +32,7 @@ pub enum Source {
 pub fn spawn(source: &Source) -> Result<(Vec<Process>, ChildStdout), UserError> {
     let mut processes = Vec::new();
     let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.env_remove("MUMZIC_PASSWORD"); // none of its business
     ffmpeg.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     match source {
         Source::File(path) => {
@@ -45,6 +46,7 @@ pub fn spawn(source: &Source) -> Result<(Vec<Process>, ChildStdout), UserError> 
             let (reader, writer) =
                 io::pipe().map_err(|err| UserError::new(format!("Couldn't create a pipe: {err}")))?;
             let mut command = Command::new(program);
+            command.env_remove("MUMZIC_PASSWORD");
             command.args(args).stdin(Stdio::null()).stdout(writer);
             processes.push(Process::spawn(command, program)?);
             // Downloads are untrusted, and could be playlists which refer to local files or internal servers. This has

@@ -619,3 +619,29 @@ fn file_names_which_are_not_utf8_are_reported() {
         }
     );
 }
+
+#[test]
+fn changes_by_others_are_not_overwritten() {
+    let setup = Setup::scanned();
+    setup.add("d.mp3", Some("D"));
+    let mut changed = false;
+    let error = run(&setup.options, &mut |_| {
+        if !std::mem::replace(&mut changed, true) {
+            let other = Connection::open(&setup.options.db).unwrap();
+            other
+                .execute("UPDATE music SET title = 'Edited' WHERE rowid = 1", [])
+                .unwrap();
+        }
+    })
+    .unwrap_err();
+    assert!(changed);
+    assert!(
+        format!("{error:#}").contains("another program has changed"),
+        "{error:#}"
+    );
+    let db = Connection::open(&setup.options.db).unwrap();
+    let title: String = db
+        .query_row("SELECT title FROM music WHERE rowid = 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(title, "Edited");
+}

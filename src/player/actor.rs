@@ -168,11 +168,12 @@ impl Actor {
                 _ = reply.send(());
             }
             Command::Reconnected(reply) => {
-                let was_suspended = std::mem::take(&mut self.is_suspended);
+                self.is_suspended = false;
                 if std::mem::take(&mut self.play_later) {
                     self.play().await;
-                } else if was_suspended {
-                    // The server may still have an old one, as nothing could be sent in the meantime
+                } else if self.playing.is_none() {
+                    // The server may still have an old one, as nothing could be sent since losing the connection. It
+                    // even remembers those of registered users from before a restart.
                     self.dependencies.announcer.set_comment(NOT_PLAYING.into());
                 }
                 _ = reply.send(());
@@ -391,7 +392,8 @@ impl Actor {
                 self.failures = 0;
                 self.list.mark_finished();
             }
-            drop(playing.message);
+            // Waits, so programs used to look up artwork are gone afterwards
+            playing.message.shutdown().await;
             if AssertUnwindSafe(playing.control.stop()).catch_unwind().await.is_err() {
                 tracing::error!("panic while stopping a stream");
             }

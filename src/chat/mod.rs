@@ -11,11 +11,12 @@ mod tests;
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures_util::FutureExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 use crate::types::{Admin, Catalog, Lookup, NowPlaying, Playback, Server};
 use commands::{Command, Context, Request};
@@ -43,8 +44,7 @@ pub struct Dispatcher {
     prefix: String,
     immediate: mpsc::Sender<Request>,
     lookups: mpsc::Sender<Request>,
-    /// Aborts the tasks once dropped
-    _workers: JoinSet<()>,
+    workers: JoinSet<()>,
 }
 
 impl Dispatcher {
@@ -64,8 +64,13 @@ impl Dispatcher {
             prefix,
             immediate,
             lookups,
-            _workers: workers,
+            workers,
         }
+    }
+
+    /// Aborts all commands. Once this returns, the programs they've started have been killed.
+    pub async fn shutdown(&mut self) {
+        self.workers.shutdown().await;
     }
 
     /// Runs the command contained in `message` (as received, so it may contain HTML), if there is any. Doesn't wait
@@ -84,13 +89,17 @@ impl Dispatcher {
             return;
         };
 
-        debug!(sender, private, ?command, "received command");
+        info!(sender, private, ?command, "received command");
         let queue = if command.needs_lookup() {
             &self.lookups
         } else {
             &self.immediate
         };
+        if command == Command::Stop {
+            self.context.stops.fetch_add(1, Ordering::Relaxed);
+        }
         let request = Request {
+            stops: self.context.stops.load(Ordering::Relaxed),
             command,
             sender: sender.to_owned(),
             private,

@@ -124,7 +124,7 @@ impl Lookup for YtDlp {
         }
 
         // Without the prefix yt-dlp would fetch any URL it's given, whitelisted or not. A flat playlist skips
-        // looking up the video itself, which is done for the title anyway.
+        // looking up the video itself, so whether it's available is only known after looking up the title.
         let id = self
             .lookup(&["--flat-playlist", "--get-id"], &format!("ytsearch1:{query}"))
             .await

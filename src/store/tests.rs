@@ -200,7 +200,9 @@ fn damaged_playlist_is_kept() {
     for content in ["", "[[\"/a.mp3\",", "[[\"/a.mp3\"]]", "[[\"a\",\"b\",\"c\"]]", "{}"] {
         fs::write(&path, content).unwrap();
         assert!(load_playlist(dir.path(), "example.com").is_err(), "{content:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        save_playlist(dir.path(), "example.com", &[]).unwrap();
+        let kept = dir.path().join("playlists/example.com.damaged");
+        assert_eq!(fs::read_to_string(kept).unwrap(), content);
     }
 }
 

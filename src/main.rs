@@ -1,10 +1,15 @@
+mod logging;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 use rumzic::{app, mumble, scan};
-use tracing_subscriber::EnvFilter;
+
+const DEFAULT_SERVER: &str = "localhost:64738";
+const DEFAULT_USERNAME: &str = "rumzic";
 
 /// A music bot for Mumble servers. Options are also read from the environment and a .env file.
 #[derive(Parser)]
@@ -27,18 +32,18 @@ enum Command {
 #[derive(Args)]
 struct RunArgs {
     /// Address of the Mumble server
-    #[arg(long, env = "MUMZIC_SERVER", default_value = "localhost:64738")]
+    #[arg(long, env = "MUMZIC_SERVER", default_value = DEFAULT_SERVER)]
     server: String,
-    #[arg(long, env = "MUMZIC_USER", default_value = "rumzic")]
+    #[arg(long, env = "MUMZIC_USER", default_value = DEFAULT_USERNAME)]
     username: String,
     /// Server password, or the user's one. Prefer the environment variable, as other users can see arguments.
     #[arg(long, env = "MUMZIC_PASSWORD", hide_env_values = true)]
     password: Option<String>,
     /// Client certificate (PEM)
-    #[arg(long, env = "MUMZIC_CERTIFICATE")]
+    #[arg(long, env = "MUMZIC_CERTIFICATE", value_parser = path_parser())]
     certificate: Option<PathBuf>,
     /// Key of the client certificate (PEM), unless it's in the same file
-    #[arg(long, env = "MUMZIC_KEY")]
+    #[arg(long, env = "MUMZIC_KEY", value_parser = path_parser())]
     key: Option<PathBuf>,
     /// Accept any server certificate
     #[arg(long, env = "MUMZIC_INSECURE", value_parser = clap::builder::FalseyValueParser::new(), num_args = 0..=1,
@@ -48,13 +53,13 @@ struct RunArgs {
     #[arg(long, env = "MUMZIC_CERT_SHA256")]
     cert_sha256: Option<String>,
     /// Where config.db and playlists are kept
-    #[arg(long, env = "MUMZIC_DATA_DIR", default_value = ".")]
+    #[arg(long, env = "MUMZIC_DATA_DIR", default_value = ".", value_parser = path_parser())]
     data_dir: PathBuf,
     /// Database of local tracks [default: the one in config.db, ./media.db]
-    #[arg(long, env = "MUMZIC_MEDIA_DB")]
+    #[arg(long, env = "MUMZIC_MEDIA_DB", value_parser = path_parser())]
     media_db: Option<PathBuf>,
     /// List of allowed URLs
-    #[arg(long, env = "MUMZIC_WHITELIST", default_value = "whitelist.txt")]
+    #[arg(long, env = "MUMZIC_WHITELIST", default_value = "whitelist.txt", value_parser = path_parser())]
     whitelist: PathBuf,
 }
 
@@ -63,7 +68,7 @@ struct ScanArgs {
     /// Directory to search for music
     root: PathBuf,
     /// Database to create or update
-    #[arg(long, env = "MUMZIC_MEDIA_DB", default_value = "media.db")]
+    #[arg(long, env = "MUMZIC_MEDIA_DB", default_value = "media.db", value_parser = path_parser())]
     db: PathBuf,
     /// Remove this from the beginning of paths. With /mnt, /mnt/Music becomes /Music
     #[arg(long, default_value = "")]
@@ -75,10 +80,7 @@ struct ScanArgs {
 
 fn main() -> ExitCode {
     let dotenv = dotenvy::dotenv();
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-        .with_writer(std::io::stderr)
-        .init();
+    let _log = logging::init();
     match dotenv {
         Err(error) if !error.not_found() => tracing::warn!("ignoring .env: {error}"),
         _ => {}
@@ -108,6 +110,15 @@ fn non_empty_path(value: Option<PathBuf>) -> Option<PathBuf> {
     value.filter(|value| value != Path::new(""))
 }
 
+fn path_or(value: PathBuf, default: &str) -> PathBuf {
+    non_empty_path(Some(value)).unwrap_or_else(|| default.into())
+}
+
+/// Unlike the default one this accepts empty paths, which are handled later.
+fn path_parser() -> impl TypedValueParser<Value = PathBuf> {
+    OsStringValueParser::new().map(PathBuf::from)
+}
+
 fn run(args: RunArgs) -> anyhow::Result<()> {
     let verification = match non_empty(args.cert_sha256) {
         Some(fingerprint) => mumble::Verification::Pinned(parse_fingerprint(&fingerprint)?),
@@ -116,16 +127,16 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     };
     let options = app::Options {
         connection: mumble::Options {
-            server: args.server,
-            username: args.username,
+            server: non_empty(Some(args.server)).unwrap_or_else(|| DEFAULT_SERVER.into()),
+            username: non_empty(Some(args.username)).unwrap_or_else(|| DEFAULT_USERNAME.into()),
             password: non_empty(args.password),
             certificate: non_empty_path(args.certificate),
             key: non_empty_path(args.key),
             verification,
         },
-        data_dir: args.data_dir,
+        data_dir: path_or(args.data_dir, "."),
         media_db: non_empty_path(args.media_db),
-        whitelist: args.whitelist,
+        whitelist: path_or(args.whitelist, "whitelist.txt"),
     };
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(app::run(options));
@@ -150,7 +161,7 @@ fn parse_fingerprint(text: &str) -> anyhow::Result<[u8; 32]> {
 fn scan(args: ScanArgs) -> anyhow::Result<()> {
     let options = scan::Options {
         root: args.root,
-        db: args.db,
+        db: path_or(args.db, "media.db"),
         trim: args.trim,
         prefix: args.prefix,
     };
@@ -193,6 +204,9 @@ mod tests {
         else {
             panic!("expected scan");
         };
+        let empty = Cli::parse_from(["rumzic", "--data-dir", "", "--media-db", ""]).run;
+        assert_eq!(path_or(empty.data_dir, "."), PathBuf::from("."));
+        assert_eq!(non_empty_path(empty.media_db), None);
         assert_eq!((args.trim.as_str(), args.root), ("/mnt", PathBuf::from("/mnt/Music")));
     }
 }

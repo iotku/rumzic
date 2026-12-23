@@ -432,10 +432,24 @@ async fn failures_to_add_tracks() {
         ["tell user Not Added: no local tracks available"]
     );
 
-    // Only a search has something else to use as title
+    // Neither exist, or they can't be played
     bot.fake.with(|state| state.title_error = true);
-    assert_eq!(bot.run("playnow a song").await, ["now https://good/a_song=a song"]);
+    assert_eq!(bot.run("playnow a song").await, ["say Not Added: no title"]);
     assert_eq!(bot.run("playnow https://good/").await, ["say Not Added: no title"]);
+    assert_eq!(
+        bot.run("play https://good/ please").await,
+        ["say Not Added: URLs must not contain spaces"]
+    );
+
+    bot.fake.with(|state| state.remaining = vec![track("/", "a"); 1000]);
+    for command in ["play 1", "playnext 1", "playnow a", "rand"] {
+        assert_eq!(
+            bot.run(command).await,
+            ["say Not Added: the queue is full"],
+            "{command}"
+        );
+    }
+    bot.fake.with(|state| state.remaining.clear());
 
     bot.fail();
     for command in ["play https://good/", "play 1", "play a", "rand"] {
@@ -637,8 +651,8 @@ async fn slow_lookups_delay_nothing_else_and_stay_in_order() {
     bot.dispatcher.dispatch("user", "!playnow https://good/2", false);
     bot.dispatcher.dispatch("user", "!rand", false);
     bot.dispatcher.dispatch("user", "!skip", false);
-    bot.dispatcher.dispatch("user", "!stop", false);
-    assert_eq!(bot.events().await, ["skip 1", "stop"]);
+    bot.dispatcher.dispatch("user", "!target", false);
+    assert_eq!(bot.events().await, ["skip 1", "target user"]);
     sleep(Duration::from_secs(30)).await;
     assert_eq!(
         bot.events().await,
@@ -891,7 +905,7 @@ async fn images_next_to_the_track() {
 async fn oversized_images_are_not_decoded() {
     let directory = tempfile::tempdir().unwrap();
     let (song, cover) = (directory.path().join("song.mp3"), directory.path().join("cover.png"));
-    image::GrayImage::new(4097, 4096).save(&cover).unwrap();
+    image::GrayImage::new(6001, 6000).save(&cover).unwrap();
     assert!(render_file(&song).await.is_none());
 
     plain(10, 10).save(&cover).unwrap();
@@ -936,4 +950,23 @@ async fn embedded_artwork() {
         assert!(status.success(), "{name}");
         assert_eq!(render_file(&path(name)).await.unwrap().width(), 31, "{name}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_also_applies_to_lookups() {
+    let bot = bot();
+    bot.fake.with(|state| state.delay = Duration::from_secs(1));
+    for command in ["play https://good/", "playnow https://good/"] {
+        assert!(bot.run(command).await.is_empty());
+        assert_eq!(bot.run("stop").await, ["stop"]);
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            bot.events().await,
+            ["say Not Added: playback was stopped in the meantime"],
+            "{command}"
+        );
+    }
+    bot.dispatcher.dispatch("user", "!play https://good/", false);
+    sleep(Duration::from_secs(2)).await;
+    assert!(!bot.events().await.iter().any(|event| event.contains("Not Added")));
 }

@@ -1,5 +1,6 @@
 //! What each command does.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::Dependencies;
@@ -7,6 +8,9 @@ use super::html::{escape, truncate};
 use super::table::{Page, Pagers, Table, fit_rows};
 use crate::types::{Catalog, MAX_SEARCH_RESULTS, Track, UserError};
 use crate::ytdlp::is_url;
+
+/// How many tracks may be queued before we refuse to add more
+const MAX_QUEUE: usize = 1000;
 
 const HELP: &str = "https://github.com/iotku/rumzic/blob/main/USAGE.md";
 
@@ -81,11 +85,15 @@ pub struct Request {
     pub command: Command,
     pub sender: String,
     pub private: bool,
+    /// Value of `Context::stops` when it was received
+    pub stops: u64,
 }
 
 /// What commands have access to
 pub struct Context {
     dependencies: Dependencies,
+    /// How many `stop` commands were received
+    pub stops: AtomicU64,
     max_lines: usize,
     pagers: Mutex<Pagers>,
 }
@@ -94,6 +102,7 @@ impl Context {
     pub fn new(dependencies: Dependencies, max_lines: usize) -> Context {
         Context {
             dependencies,
+            stops: AtomicU64::new(0),
             max_lines: max_lines.max(1),
             pagers: Mutex::default(),
         }
@@ -122,7 +131,7 @@ impl Context {
         let sender = &request.sender;
         match &request.command {
             Command::Add(argument) => self.add(request, argument).await,
-            Command::PlayNow(argument) => match self.resolve(argument).await {
+            Command::PlayNow(argument) => match self.resolve_to_play(request, argument).await {
                 Ok(track) => playback.play_now(track).await,
                 Err(error) => self.reply_error(request, "Not Added: ", &error),
             },
@@ -202,8 +211,12 @@ impl Context {
         if argument.is_empty() {
             return Err(UserError::new("no ID, URL or search provided"));
         }
+        self.check_queue().await?;
 
         if is_url(argument) {
+            if argument.contains(char::is_whitespace) {
+                return Err(UserError::new("URLs must not contain spaces"));
+            }
             if !lookup.is_allowed(argument) {
                 return Err(UserError::new("URL doesn't meet whitelist"));
             }
@@ -223,13 +236,36 @@ impl Context {
         }
 
         let path = lookup.search(argument).await?;
-        // It may still play without a title, so don't give up on it yet
-        let human = lookup.title(&path).await.unwrap_or_else(|_| argument.to_owned());
+        // Fails if the video isn't available
+        let human = lookup.title(&path).await?;
         Ok(Track { path, human })
     }
 
+    /// Like `resolve`, but for commands which start playback. That would be a surprise after `stop`, which doesn't have
+    /// to wait for lookups.
+    async fn resolve_to_play(&self, request: &Request, argument: &str) -> Result<Track, UserError> {
+        let track = self.resolve(argument).await?;
+        self.check_stopped(request)?;
+        Ok(track)
+    }
+
+    fn check_stopped(&self, request: &Request) -> Result<(), UserError> {
+        if self.stops.load(Ordering::Relaxed) != request.stops {
+            return Err(UserError::new("playback was stopped in the meantime"));
+        }
+        Ok(())
+    }
+
+    /// Not exact when several commands run at once, but it's only meant to limit how much memory can be used.
+    async fn check_queue(&self) -> Result<(), UserError> {
+        if self.dependencies.playback.remaining().await.len() >= MAX_QUEUE {
+            return Err(UserError::new("the queue is full"));
+        }
+        Ok(())
+    }
+
     async fn add(&self, request: &Request, argument: &str) {
-        let track = match self.resolve(argument).await {
+        let track = match self.resolve_to_play(request, argument).await {
             Ok(track) => track,
             Err(error) => return self.reply_error(request, "Not Added: ", &error),
         };
@@ -245,9 +281,12 @@ impl Context {
             .parse::<i64>()
             .map_or(1, |amount| usize::try_from(amount).unwrap_or(1));
         let amount = amount.clamp(1, self.max_lines);
+        if let Err(error) = self.check_queue().await {
+            return self.reply_error(request, "Not Added: ", &error);
+        }
         let tracks = match self.catalog(move |catalog| catalog.random(amount)).await {
             Ok(tracks) if tracks.is_empty() => Err(UserError::new("no local tracks available")),
-            result => result,
+            result => result.and_then(|tracks| self.check_stopped(request).map(|()| tracks)),
         };
         let tracks = match tracks {
             Ok(tracks) => tracks,

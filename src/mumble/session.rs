@@ -19,9 +19,12 @@ use super::outbox::Throttle;
 use super::state::State;
 use super::{Disconnect, Event, Hold, Shared, voice};
 
-const PING_INTERVAL: Duration = Duration::from_secs(15);
-/// The server replies to pings, so this is three of them
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// The server replies to pings. Playback goes on until then, but no one can hear it.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Audio isn't sent while a ping has been unanswered for this long. Otherwise the system would keep many seconds of it
+/// while the connection is stuck, and send everything at once afterwards.
+const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long `Client::disconnect` waits for queued messages
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long to wait for the other side when the connection is ending anyway
@@ -214,6 +217,7 @@ async fn write(
         }
         if now >= next_ping {
             next_ping = now + PING_INTERVAL;
+            shared.lock().unanswered_ping.get_or_insert(now);
             sink.send(msgs::Ping::new().into()).await?;
             continue;
         }
@@ -263,6 +267,9 @@ impl Shared {
         // Must happen before sending audio, which refers to it
         if let Some(targets) = inner.state.take_target_change() {
             return Some(targets.into());
+        }
+        if inner.unanswered_ping.is_some_and(|sent| sent.elapsed() > STALL_TIMEOUT) {
+            return None;
         }
         let target = inner.state.target_id();
         loop {
@@ -329,6 +336,10 @@ impl Shared {
             }
             ControlPacket::UserRemove(user) => {
                 state.remove_user(user.session());
+                self.wake.notify_one();
+            }
+            ControlPacket::Ping(_) => {
+                inner.unanswered_ping = None;
                 self.wake.notify_one();
             }
             ControlPacket::ServerConfig(config) => state.update_config(&config),
