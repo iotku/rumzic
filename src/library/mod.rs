@@ -1,5 +1,6 @@
 //! The local tracks listed in `media.db`, which may be replaced at any time while the bot is running.
 
+mod browse;
 pub mod schema;
 
 use std::fs::{self, Metadata};
@@ -14,6 +15,8 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row};
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
+
+pub use browse::{Album, AlbumKey, Artist, Folder, Listing, LocalTrack, PAGE};
 
 use crate::types::{Catalog, MAX_SEARCH_RESULTS, SearchResults, Track, UserError};
 
@@ -226,8 +229,9 @@ fn read_tracks(path: &Path) -> Result<Tracks, String> {
     if removed > 0 {
         warn!("Ignoring {removed} local tracks whose path is empty or not valid UTF-8");
     }
+    browse::prepare(&copy).map_err(|error| describe(path, &error))?;
     let count = copy
-        .query_row("SELECT COUNT(*) FROM music", [], |row| row.get::<_, i64>(0))
+        .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get::<_, i64>(0))
         .map_err(|error| describe(path, &error))?;
     Ok(Tracks {
         db: Mutex::new(copy),
@@ -345,7 +349,19 @@ fn track(row: &Row) -> rusqlite::Result<Track> {
     } else {
         format!("{artist} - {title}")
     };
-    Ok(Track { path, human })
+    Ok(Track {
+        duration: duration(row)?,
+        ..Track::new(path, human)
+    })
+}
+
+/// Null if unknown
+fn duration(row: &Row) -> rusqlite::Result<Option<Duration>> {
+    let milliseconds = row.get_ref("duration")?.as_i64_or_null().unwrap_or_default();
+    Ok(milliseconds
+        .and_then(|milliseconds| u64::try_from(milliseconds).ok())
+        .filter(|&milliseconds| milliseconds > 0)
+        .map(Duration::from_millis))
 }
 
 fn failure(error: rusqlite::Error) -> UserError {
@@ -353,13 +369,13 @@ fn failure(error: rusqlite::Error) -> UserError {
 }
 
 fn random(db: &Connection, amount: usize) -> rusqlite::Result<Vec<Track>> {
-    db.prepare_cached("SELECT artist, title, path FROM music ORDER BY random() LIMIT ?")?
+    db.prepare_cached("SELECT artist, title, path, duration FROM tracks ORDER BY random() LIMIT ?")?
         .query_map([i64::try_from(amount).unwrap_or(i64::MAX)], track)?
         .collect()
 }
 
 fn by_id(db: &Connection, id: i64) -> rusqlite::Result<Option<Track>> {
-    db.prepare_cached("SELECT artist, title, path FROM music WHERE ROWID = ?")?
+    db.prepare_cached("SELECT artist, title, path, duration FROM tracks WHERE id = ?")?
         .query_row([id], track)
         .optional()
 }
@@ -368,9 +384,9 @@ fn search(db: &Connection, query: &str) -> rusqlite::Result<SearchResults> {
     let query = query.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_");
     let mut rows = db
         .prepare_cached(
-            r"SELECT ROWID AS id, artist, title, album, path FROM music
+            r"SELECT id, artist, title, album, path, duration FROM tracks
             WHERE (coalesce(artist, '') || ' ' || coalesce(title, '')) LIKE ? ESCAPE '\'
-            ORDER BY artist, album, ROWID LIMIT ?",
+            ORDER BY artist, album, id LIMIT ?",
         )?
         .query_map((format!("%{query}%"), MAX_SEARCH_RESULTS as i64 + 1), |row| {
             Ok(format!(

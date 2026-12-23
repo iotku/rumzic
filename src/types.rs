@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use image::DynamicImage;
-use tokio::sync::oneshot;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{oneshot, watch};
 
 /// Identifies a user for as long as they're connected.
 pub type SessionId = u32;
@@ -16,7 +17,23 @@ pub struct Track {
     pub path: String,
     /// "Human friendly" title. Plain text, so it must be escaped before being sent as HTML.
     pub human: String,
+    /// None if unknown, or if it doesn't end like a live stream
+    pub duration: Option<Duration>,
 }
+
+impl Track {
+    /// A track of unknown length.
+    pub fn new(path: impl Into<String>, human: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            human: human.into(),
+            duration: None,
+        }
+    }
+}
+
+/// How many tracks may be queued before we refuse to add more
+pub const MAX_QUEUE: usize = 1000;
 
 /// Identifies an entry of the queue, which unlike its position never changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +52,20 @@ pub struct Skipped {
     pub skipped: usize,
     /// How many tracks there were to skip to
     pub available: usize,
+}
+
+/// Internet radio. Serialized the same way as in mumzic's radios.json.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Station {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub genre: String,
+    /// Whether the URL is a page yt-dlp has to find the stream of. It must be whitelisted then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_ytdlp: bool,
 }
 
 /// Failures which are shown to users. Messages are plain text.
@@ -69,6 +100,20 @@ pub trait StreamFactory: Send + Sync {
         volume: f32,
         ended: oneshot::Sender<StreamEnd>,
     ) -> Result<Box<dyn StreamControl>, UserError>;
+
+    /// Like `start`, for something which doesn't end. `title` receives what the station says it's playing, as plain
+    /// text.
+    fn start_station(
+        &self,
+        station: &Station,
+        volume: f32,
+        ended: oneshot::Sender<StreamEnd>,
+        title: watch::Sender<Option<String>>,
+    ) -> Result<Box<dyn StreamControl>, UserError>;
+
+    /// Downloads a track in the background, so that `start` can play it right away. There's only ever one of these:
+    /// this drops any other one, which is all it does for None and for tracks which don't need it.
+    fn preload(&self, track: Option<&Track>);
 }
 
 /// A stream which is currently playing. Dropping it stops the stream as well.
@@ -76,6 +121,9 @@ pub trait StreamFactory: Send + Sync {
 pub trait StreamControl: Send + Sync {
     /// 0.0 to 1.0, applies to audio which hasn't been sent yet.
     fn set_volume(&self, volume: f32);
+
+    /// How much audio was sent
+    fn played(&self) -> Duration;
 
     /// Stops playback. Once this returns the stream won't send any more audio, and its processes have been killed.
     async fn stop(self: Box<Self>);
@@ -118,6 +166,45 @@ pub trait Playback: Send + Sync {
     async fn set_volume(&self, volume: f32);
 }
 
+/// Where to add tracks to the queue
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Position {
+    /// At the end, starting playback if nothing is playing
+    End,
+    /// After the current track, without starting playback
+    Next,
+    /// In place of the current track
+    Now,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Stopped,
+    /// Something was started, but there's no audio yet
+    Loading,
+    Playing,
+}
+
+/// Everything there is to know about the player.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerState {
+    pub status: Status,
+    /// How much of the current track was played at the time of `measured`
+    pub elapsed: Duration,
+    pub measured: tokio::time::Instant,
+    /// The tracks which haven't finished playing. The first one is the current one unless there's a station.
+    pub queue: Vec<QueueItem>,
+    /// The internet radio station which is playing instead of the queue
+    pub station: Option<Station>,
+    /// What the station says it's playing
+    pub station_title: Option<String>,
+    /// Whether random tracks are played once the queue runs out
+    pub shuffle: bool,
+    pub volume: f32,
+}
+
 /// What the "Now Playing" message is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NowPlaying {
@@ -136,6 +223,8 @@ pub trait Announcer: Send + Sync {
     fn set_comment(&self, html: String);
     /// Renders the "Now Playing" message including artwork, which may take several seconds.
     async fn render(&self, now_playing: &NowPlaying) -> String;
+    /// The message for a station, and what it says it's playing.
+    fn render_station(&self, station: &Station, title: Option<&str>) -> String;
 }
 
 // ---------------------------------------------------------------- tracks
@@ -165,8 +254,8 @@ pub trait Catalog: Send + Sync {
 pub trait Lookup: Send + Sync {
     /// Whether the whitelist allows playing `url`.
     fn is_allowed(&self, url: &str) -> bool;
-    /// The title for a URL, or an error if there's nothing playable. Callers must check `is_allowed` first.
-    async fn title(&self, url: &str) -> Result<String, UserError>;
+    /// The track at a URL, or an error if there's nothing playable. Callers must check `is_allowed` first.
+    async fn track(&self, url: &str) -> Result<Track, UserError>;
     /// The URL of the first YouTube result.
     async fn search(&self, query: &str) -> Result<String, UserError>;
     async fn thumbnail(&self, url: &str) -> Result<DynamicImage, UserError>;

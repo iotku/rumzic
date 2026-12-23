@@ -169,7 +169,7 @@ impl Lookup for Fake {
     fn is_allowed(&self, url: &str) -> bool {
         url.starts_with("https://good/")
     }
-    async fn title(&self, url: &str) -> Result<String, UserError> {
+    async fn track(&self, url: &str) -> Result<Track, UserError> {
         assert!(self.is_allowed(url));
         self.delay().await;
         self.check()?;
@@ -177,7 +177,7 @@ impl Lookup for Fake {
             if state.title_error {
                 Err(UserError::new("no title"))
             } else {
-                Ok(state.title.clone())
+                Ok(Track::new(url, &state.title))
             }
         })
     }
@@ -252,10 +252,7 @@ impl Bot {
 }
 
 fn track(path: &str, human: &str) -> Track {
-    Track {
-        path: path.into(),
-        human: human.into(),
-    }
+    Track::new(path, human)
 }
 
 /// Panics unless every element is closed in the right order, and there are no stray special characters.
@@ -969,4 +966,17 @@ async fn stop_also_applies_to_lookups() {
     bot.dispatcher.dispatch("user", "!play https://good/", false);
     sleep(Duration::from_secs(2)).await;
     assert!(!bot.events().await.iter().any(|event| event.contains("Not Added")));
+}
+
+#[test]
+fn stations_are_escaped() {
+    let station = Station {
+        name: EVIL.into(),
+        genre: EVIL.into(),
+        ..Station::default()
+    };
+    let html = render_station(&station, Some(EVIL));
+    assert_well_formed(&html);
+    assert!(!html.contains(EVIL));
+    assert!(!render_station(&station, None).is_empty());
 }

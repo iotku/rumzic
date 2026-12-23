@@ -97,23 +97,23 @@ fn stream_arguments() {
 #[tokio::test]
 async fn title() {
     let fake = Fake::new(&format!("{SAVE_ARGS}\nprintf '\\n  A \\001<b>title</b> \\nother\\n'"));
-    assert_eq!(fake.ytdlp.title(URL).await.unwrap(), "A <b>title</b>");
+    assert_eq!(fake.ytdlp.track(URL).await.unwrap().human, "A <b>title</b>");
     assert_eq!(
         fake.args().join(" "),
-        format!("--no-playlist --playlist-items 1 --socket-timeout 10 -e -- {URL}")
+        format!("--no-playlist --playlist-items 1 --socket-timeout 10 --print %(duration)s %(title)s -- {URL}")
     );
 }
 
 #[tokio::test]
 async fn empty_title_is_url() {
-    assert_eq!(Fake::new("echo").ytdlp.title(URL).await.unwrap(), URL);
+    assert_eq!(Fake::new("echo").ytdlp.track(URL).await.unwrap().human, URL);
 }
 
 #[tokio::test]
 async fn long_output_is_truncated() {
     // Far more than fits into the pipes, without a line break
     let fake = Fake::new("head -c 1000000 /dev/zero | tr '\\0' x\nhead -c 1000000 /dev/zero >&2");
-    assert_eq!(fake.ytdlp.title(URL).await.unwrap(), "x".repeat(300));
+    assert_eq!(fake.ytdlp.track(URL).await.unwrap().human, "x".repeat(300));
     assert_eq!(clean_title(&"ä".repeat(301)), "ä".repeat(300));
 }
 
@@ -121,7 +121,7 @@ async fn long_output_is_truncated() {
 async fn failures() {
     let fake = Fake::new("echo output; echo problem >&2; exit 1");
     assert_eq!(
-        fake.ytdlp.title(URL).await.unwrap_err().0,
+        fake.ytdlp.track(URL).await.unwrap_err().0,
         format!("YDL failed to get title for: {URL}")
     );
     assert_eq!(
@@ -141,7 +141,7 @@ async fn timeout_kills_children() {
     let script = r#"(touch "$0.started"; sleep 2; touch "$0.survived") & wait"#;
     let fake = Fake::with(script, WHITELIST, Duration::from_secs(1));
     let start = Instant::now();
-    assert!(fake.ytdlp.title(URL).await.is_err());
+    assert!(fake.ytdlp.track(URL).await.is_err());
     assert!(start.elapsed() < Duration::from_millis(1900));
     assert!(fake.exists("started"));
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -153,7 +153,7 @@ async fn dropping_kills_children() {
     let fake = Fake::new(r#"(touch "$0.started"; sleep 1; touch "$0.survived") & wait"#);
     let started = fake.file("started");
     tokio::select! {
-        _ = fake.ytdlp.title(URL) => panic!("finished"),
+        _ = fake.ytdlp.track(URL) => panic!("finished"),
         () = wait_for(&started) => {}
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -164,7 +164,7 @@ async fn dropping_kills_children() {
 async fn children_do_not_delay_result() {
     let fake = Fake::new("sleep 15 & echo title");
     let start = Instant::now();
-    assert_eq!(fake.ytdlp.title(URL).await.unwrap(), "title");
+    assert_eq!(fake.ytdlp.track(URL).await.unwrap().human, "title");
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
@@ -174,7 +174,7 @@ async fn limits_concurrent_lookups() {
     let lookups: Vec<_> = (0..5)
         .map(|_| {
             let ytdlp = fake.ytdlp.clone();
-            tokio::spawn(async move { ytdlp.title(URL).await })
+            tokio::spawn(async move { ytdlp.track(URL).await })
         })
         .collect();
     let running = || std::fs::read(fake.file("running")).map_or(0, |lines| lines.len());
@@ -186,7 +186,7 @@ async fn limits_concurrent_lookups() {
 
     std::fs::write(fake.file("continue"), "").unwrap();
     for lookup in lookups {
-        assert_eq!(lookup.await.unwrap().unwrap(), "title");
+        assert_eq!(lookup.await.unwrap().unwrap().human, "title");
     }
     assert_eq!(running(), 5);
 }
@@ -246,9 +246,85 @@ async fn live() {
     let url = ytdlp.search("rick astley never gonna give you up").await.unwrap();
     println!("search: {url}");
     assert!(ytdlp.is_allowed(&url));
-    let title = ytdlp.title(&url).await.unwrap();
+    let title = ytdlp.track(&url).await.unwrap().human;
     println!("title: {title}");
     assert!(title.to_lowercase().contains("never gonna"));
     let image = ytdlp.thumbnail(&url).await.unwrap();
+    let results = ytdlp.list("rick astley").await.unwrap();
+    println!("results: {:?}", results.entries.first());
+    assert!(results.entries.len() > 5 && results.entries.iter().any(|entry| entry.seconds.is_some()));
     println!("thumbnail: {}x{}", image.width(), image.height());
+}
+
+#[tokio::test]
+async fn durations() {
+    for (output, seconds, title) in [
+        ("213 A title", Some(213.0), "A title"),
+        ("12.5 1 2", Some(12.5), "1 2"),
+        ("NA Live", None, "Live"),
+        ("-5 x", None, "x"),
+        ("inf x", None, "x"),
+    ] {
+        let track = Fake::new(&format!("echo '{output}'")).ytdlp.track(URL).await.unwrap();
+        assert_eq!(
+            track.duration.map(|duration| duration.as_secs_f64()),
+            seconds,
+            "{output}"
+        );
+        assert_eq!(track.human, title);
+    }
+}
+
+#[tokio::test]
+async fn lists_playlists() {
+    let lines = [
+        r#"{"id":"dQw4w9WgXcQ","ie_key":"Youtube","url":"x","title":"A","duration":10,"channel":"C","playlist_title":"P"}"#,
+        r#"{"id":"dQw4w9WgXcQ","ie_key":"Youtube","title":"[Private video]"}"#,
+        "not json",
+        r#"{"id":"1","webpage_url":"https://soundcloud.com/a/b","url":"https://cdn.example/x","uploader":"U"}"#,
+        r#"{"id":"2","url":"https://elsewhere.example/","title":"Not allowed"}"#,
+    ];
+    let fake = Fake::new(&format!("{SAVE_ARGS}\ncat <<'END'\n{}\nEND\nexit 1", lines.join("\n")));
+    let entry = |url: &str, title: &str, channel: &str, seconds| Entry {
+        url: url.into(),
+        title: title.into(),
+        channel: channel.into(),
+        seconds,
+    };
+    let expected = [
+        entry("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "A", "C", Some(10.0)),
+        entry("https://soundcloud.com/a/b", "https://soundcloud.com/a/b", "U", None),
+    ];
+    let playlist = fake.ytdlp.list(URL).await.unwrap();
+    assert_eq!(
+        (playlist.title.as_str(), playlist.entries.as_slice()),
+        ("P", &expected[..])
+    );
+    assert_eq!(fake.args().last().unwrap(), URL);
+
+    let results = fake.ytdlp.list(" some --song ").await.unwrap();
+    assert_eq!((results.title.as_str(), results.entries.len()), ("", 2));
+    assert_eq!(fake.args()[fake.args().len() - 2..], ["--", "ytsearch30:some --song"]);
+}
+
+#[tokio::test]
+async fn lists_only_what_is_allowed() {
+    let fake = Fake::new(SAVE_ARGS);
+    for (input, error) in [
+        ("https://example.com/", "URL doesn't meet whitelist"),
+        ("file:///etc/passwd", "URL doesn't meet whitelist"),
+        (" ", "nothing to search for"),
+    ] {
+        assert_eq!(fake.ytdlp.list(input).await.unwrap_err().0, error);
+    }
+    assert!(!fake.exists("args"));
+    assert_eq!(fake.ytdlp.list(URL).await.unwrap_err().0, "nothing found");
+}
+
+#[tokio::test]
+async fn thumbnails_are_only_looked_up_once() {
+    let fake = Fake::new(r#"echo >> "$0.count"; exit 1"#);
+    let (a, b) = tokio::join!(fake.ytdlp.thumbnail(URL), fake.ytdlp.thumbnail(URL));
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(std::fs::read_to_string(fake.file("count")).unwrap().lines().count(), 1);
 }

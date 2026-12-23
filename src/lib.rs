@@ -7,6 +7,8 @@ pub mod library;
 pub mod mumble;
 pub mod player;
 pub mod scan;
+pub mod stations;
 pub mod store;
 pub mod types;
+pub mod web;
 pub mod ytdlp;

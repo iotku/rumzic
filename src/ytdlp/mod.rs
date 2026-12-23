@@ -1,5 +1,6 @@
 //! Looks up tracks with yt-dlp, limited to URLs on a whitelist.
 
+mod playlist;
 mod process;
 mod thumbnail;
 mod whitelist;
@@ -9,15 +10,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use image::DynamicImage;
-use tokio::sync::Semaphore;
+use image::imageops::FilterType;
+use tokio::sync::{Mutex, Semaphore};
 
-use crate::types::{Lookup, UserError};
+use crate::types::{Lookup, Track, UserError};
+pub use playlist::{Entry, Playlist};
 use thumbnail::Downloader;
 use whitelist::Whitelist;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LOOKUPS: usize = 3;
 const MAX_TITLE_CHARS: usize = 300;
+const MAX_THUMBNAIL_SIZE: u32 = 640;
 
 /// Whether text looks like a URL of any scheme, as opposed to a search or track ID.
 pub fn is_url(text: &str) -> bool {
@@ -57,6 +61,7 @@ pub struct YtDlp {
     whitelist: Whitelist,
     lookups: Semaphore,
     downloader: Downloader,
+    thumbnail: Mutex<Option<(String, Result<DynamicImage, UserError>)>>,
 }
 
 impl YtDlp {
@@ -75,6 +80,7 @@ impl YtDlp {
             whitelist,
             lookups: Semaphore::new(MAX_LOOKUPS),
             downloader,
+            thumbnail: Mutex::default(),
         }
     }
 
@@ -109,13 +115,21 @@ impl Lookup for YtDlp {
         self.whitelist.allows(url)
     }
 
-    async fn title(&self, url: &str) -> Result<String, UserError> {
-        let title = self
-            .lookup(&["-e"], url)
+    async fn track(&self, url: &str) -> Result<Track, UserError> {
+        let line = self
+            .lookup(&["--print", "%(duration)s %(title)s"], url)
             .await
             .ok_or_else(|| UserError::new(format!("YDL failed to get title for: {url}")))?;
-        let title = clean_title(&title);
-        Ok(if title.is_empty() { url.to_owned() } else { title })
+        let (duration, title) = match line.split_once(' ') {
+            Some(("NA", title)) => (None, title),
+            Some((seconds, title)) if seconds.parse::<f64>().is_ok() => (to_duration(seconds.parse().ok()), title),
+            _ => (None, line.as_str()),
+        };
+        let title = clean_title(title);
+        Ok(Track {
+            duration,
+            ..Track::new(url, if title.is_empty() { url } else { &title })
+        })
     }
 
     async fn search(&self, query: &str) -> Result<String, UserError> {
@@ -135,7 +149,29 @@ impl Lookup for YtDlp {
         Ok(format!("https://www.youtube.com/watch?v={id}"))
     }
 
+    /// The last one is kept, as it's needed both for the channel and the web interface.
     async fn thumbnail(&self, url: &str) -> Result<DynamicImage, UserError> {
+        // Anyone else who wants the same one waits for it here
+        let mut last = self.thumbnail.lock().await;
+        if let Some((last_url, result)) = &*last
+            && last_url == url
+        {
+            return result.clone();
+        }
+        let result = self.fetch_thumbnail(url).await.map(|image| {
+            if image.width().max(image.height()) > MAX_THUMBNAIL_SIZE {
+                image.resize(MAX_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE, FilterType::Triangle)
+            } else {
+                image
+            }
+        });
+        *last = Some((url.to_owned(), result.clone()));
+        result
+    }
+}
+
+impl YtDlp {
+    async fn fetch_thumbnail(&self, url: &str) -> Result<DynamicImage, UserError> {
         let address = self
             .lookup(&["--get-thumbnail"], url)
             .await
@@ -147,7 +183,13 @@ impl Lookup for YtDlp {
     }
 }
 
-fn clean_title(title: &str) -> String {
+/// None unless it's a sensible length
+fn to_duration(seconds: Option<f64>) -> Option<Duration> {
+    let duration = Duration::try_from_secs_f64(seconds?).ok()?;
+    (duration > Duration::ZERO && duration < Duration::from_secs(1_000_000)).then_some(duration)
+}
+
+pub(crate) fn clean_title(title: &str) -> String {
     let printable: String = title.chars().filter(|c| !c.is_control()).collect();
     let short: String = printable.trim().chars().take(MAX_TITLE_CHARS).collect();
     short.trim_end().to_owned()

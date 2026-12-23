@@ -8,14 +8,16 @@ use image::DynamicImage;
 use opus::{Channels, Decoder};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::TempDir;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::{sleep, timeout};
 
+use super::feed;
 use super::pacer::{self, Outcome, Shared};
+use super::preload::Preload;
 use super::process::Source;
 use super::stream::{self, STALL_TIMEOUT, Stream};
 use super::{local_source, remote_source};
-use crate::types::{AudioSink, Lookup, StreamControl, StreamEnd, UserError};
+use crate::types::{AudioSink, Lookup, StreamControl, StreamEnd, Track, UserError};
 
 const FRAME: Duration = Duration::from_millis(20);
 /// Both channels of the test audio have this amplitude
@@ -554,7 +556,7 @@ impl Lookup for NothingAllowed {
     fn is_allowed(&self, _url: &str) -> bool {
         false
     }
-    async fn title(&self, _url: &str) -> Result<String, UserError> {
+    async fn track(&self, _url: &str) -> Result<Track, UserError> {
         unreachable!()
     }
     async fn search(&self, _query: &str) -> Result<String, UserError> {
@@ -568,14 +570,128 @@ impl Lookup for NothingAllowed {
 #[test]
 fn sources_are_checked() {
     let result = remote_source(&NothingAllowed, "https://example.com");
-    assert_eq!(result, Err(UserError::new("URL doesn't meet whitelist")));
+    assert_eq!(result.unwrap_err(), UserError::new("URL doesn't meet whitelist"));
 
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("missing.flac");
     for path in [dir.path(), &missing] {
         assert_eq!(
-            local_source(path.to_str().unwrap()),
-            Err(UserError::new("file not found"))
+            local_source(path.to_str().unwrap()).unwrap_err(),
+            UserError::new("file not found")
         );
     }
+}
+
+#[tokio::test]
+async fn preloads_are_played() {
+    let dir = TempDir::new().unwrap();
+    let file = generate(&dir, "a.flac", 1.0);
+    let preload = |script: &str| {
+        let args = ["-c", script, "sh", &file].map(String::from);
+        Preload::start("x".into(), "sh", &args).unwrap()
+    };
+    // Finished, still running, and pausing while it's played
+    for (script, wait) in [
+        (r#"cat "$1""#, 500),
+        (r#"sleep 0.3; cat "$1""#, 0),
+        (r#"head -c 20000 "$1"; sleep 0.7; tail -c +20001 "$1""#, 300),
+    ] {
+        let preload = preload(script);
+        sleep(Duration::from_millis(wait)).await;
+        let (sink, end) = play(Source::Download(preload.take().unwrap())).await;
+        assert_eq!(end.error, None, "{script}");
+        assert_eq!(sink.duration(), Duration::from_secs(1), "{script}");
+        sink.assert_single_last();
+    }
+
+    for script in ["exit 1", r#"cat "$1"; exit 1"#, "exit 0"] {
+        let preload = preload(script);
+        sleep(Duration::from_millis(500)).await;
+        assert!(preload.take().is_none(), "{script}");
+    }
+    let (_, end) = play(Source::Download(
+        preload("sleep 0.5; echo oops >&2; exit 3").take().unwrap(),
+    ))
+    .await;
+    assert!(end.error.unwrap().contains("oops"));
+}
+
+#[tokio::test]
+async fn preloads_end_when_dropped_or_too_large() {
+    let dir = TempDir::new().unwrap();
+    let pid_file = dir.path().join("pid").to_str().unwrap().to_owned();
+    let start = |limit| {
+        let _ = std::fs::remove_file(&pid_file);
+        let args = ["-c", r#"echo $$ > "$1"; echo 12345; exec sleep 60"#, "sh", &pid_file].map(String::from);
+        Preload::with_limit("x".into(), "sh", &args, limit).unwrap()
+    };
+    let written = async || {
+        while !std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let preload = start(1000);
+    written().await;
+    sleep(Duration::from_millis(700)).await;
+    drop(preload);
+    assert_orphan_ends(&pid_file).await;
+
+    let preload = start(3);
+    written().await;
+    assert_orphan_ends(&pid_file).await;
+    assert!(preload.take().is_none());
+}
+
+/// Responds to each connection with the first response whose path is requested
+async fn serve(responses: Vec<(&'static str, Vec<u8>)>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut connection, _)) = listener.accept().await {
+            let mut request = vec![0; 4096];
+            let length = connection.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..length]).to_ascii_lowercase();
+            assert!(request.contains("icy-metadata: 1"));
+            let path = request.split(' ').nth(1).unwrap();
+            let response = responses.iter().find(|(name, _)| *name == path).unwrap();
+            let _ = connection.write_all(&response.1).await;
+        }
+    });
+    format!("http://{address}")
+}
+
+async fn play_station(url: String) -> (Arc<Recorder>, StreamEnd, Option<String>) {
+    let (title, receiver) = watch::channel(None);
+    let client = feed::client().unwrap();
+    let (sink, end) = play(Source::Station(feed::Station { client, url, title })).await;
+    let title = receiver.borrow().clone();
+    (sink, end, title)
+}
+
+#[tokio::test]
+async fn plays_stations() {
+    let dir = TempDir::new().unwrap();
+    let audio = std::fs::read(generate(&dir, "a.flac", 1.0)).unwrap();
+    let mut stream = b"HTTP/1.1 200 OK\r\nicy-metaint: 5000\r\n\r\n".to_vec();
+    for (index, chunk) in audio.chunks(5000).enumerate() {
+        stream.extend_from_slice(chunk);
+        if chunk.len() == 5000 {
+            stream.push(2);
+            stream.extend_from_slice(format!("{:\0<32}", format!("StreamTitle='Song {}';", index.min(3))).as_bytes());
+        }
+    }
+    let playlist = b"HTTP/1.1 200 OK\r\nContent-Type: audio/x-scpls\r\n\r\n[playlist]\nFile1=/live\n".to_vec();
+    let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let server = serve(vec![("/live", stream), ("/list.pls", playlist), ("/missing", missing)]).await;
+    for path in ["/live", "/list.pls"] {
+        let (sink, end, title) = play_station(format!("{server}{path}")).await;
+        assert_eq!(end.error, None);
+        assert_eq!(sink.duration(), Duration::from_secs(1));
+        assert_eq!(title.as_deref(), Some("Song 3"));
+    }
+    let (_, end, _) = play_station(format!("{server}/missing")).await;
+    assert_eq!(end.error.unwrap(), "The station returned 404 Not Found");
+    let (_, end, _) = play_station("http://127.0.0.1:1/".into()).await;
+    assert!(end.error.unwrap().to_lowercase().contains("refused"));
 }

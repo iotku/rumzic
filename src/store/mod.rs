@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::types::Track;
@@ -242,7 +243,7 @@ pub fn save_playlist(dir: &Path, hostname: &str, tracks: &[Track]) -> anyhow::Re
 
 fn try_save_playlist(dir: &Path, hostname: &str, tracks: &[Track]) -> anyhow::Result<()> {
     let path = playlist_path(dir, hostname)?;
-    let entries: Vec<_> = tracks.iter().map(|track| (&track.path, &track.human)).collect();
+    let entries: Vec<_> = tracks.iter().map(Entry::from).collect();
     let output = serde_json::to_vec(&entries)?;
 
     let playlists = dir.join(PLAYLISTS);
@@ -292,9 +293,40 @@ fn try_load_playlist(dir: &Path, hostname: &str) -> anyhow::Result<Vec<Track>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         result => result.with_context(|| format!("could not read {}", path.display()))?,
     };
-    let entries: Vec<(String, String)> =
+    let entries: Vec<Entry> =
         serde_json::from_slice(&content).with_context(|| format!("{} is damaged", path.display()))?;
-    Ok(entries.into_iter().map(|(path, human)| Track { path, human }).collect())
+    Ok(entries.into_iter().map(Track::from).collect())
+}
+
+/// mumzic only knows the first form
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Plain(String, String),
+    /// With the length in seconds
+    Timed(String, String, f64),
+}
+
+impl From<&Track> for Entry {
+    fn from(track: &Track) -> Entry {
+        let (path, human) = (track.path.clone(), track.human.clone());
+        match track.duration {
+            Some(duration) => Entry::Timed(path, human, duration.as_secs_f64()),
+            None => Entry::Plain(path, human),
+        }
+    }
+}
+
+impl From<Entry> for Track {
+    fn from(entry: Entry) -> Track {
+        match entry {
+            Entry::Plain(path, human) => Track::new(path, human),
+            Entry::Timed(path, human, seconds) => Track {
+                duration: Duration::try_from_secs_f64(seconds).ok(),
+                ..Track::new(path, human)
+            },
+        }
+    }
 }
 
 fn playlist_path(dir: &Path, hostname: &str) -> anyhow::Result<PathBuf> {

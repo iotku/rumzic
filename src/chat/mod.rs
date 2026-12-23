@@ -1,6 +1,6 @@
 //! Chat commands and the messages sent in response.
 
-mod artwork;
+pub(crate) mod artwork;
 mod commands;
 mod html;
 mod now_playing;
@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info};
 
-use crate::types::{Admin, Catalog, Lookup, NowPlaying, Playback, Server};
+use crate::types::{Admin, Catalog, Lookup, NowPlaying, Playback, Server, Station};
 use commands::{Command, Context, Request};
 
 /// Commands which may wait in line before we refuse any more
@@ -123,4 +123,9 @@ async fn work(context: Arc<Context>, mut requests: mpsc::Receiver<Request>) {
 /// Renders the "Now Playing" message with artwork, in at most `max_length` characters. May take several seconds.
 pub async fn render_now_playing(lookup: &dyn Lookup, now_playing: &NowPlaying, max_length: usize) -> String {
     now_playing::render(lookup, now_playing, max_length).await
+}
+
+/// The "Now Playing" message for a station, and what it says it's playing.
+pub fn render_station(station: &Station, title: Option<&str>) -> String {
+    now_playing::render_station(station, title)
 }

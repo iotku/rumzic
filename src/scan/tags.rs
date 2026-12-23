@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use lofty::config::{ParseOptions, ParsingMode};
-use lofty::file::{FileType, TaggedFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
 
@@ -23,6 +24,16 @@ pub struct Tags {
     pub artist: String,
     pub album: String,
     pub title: String,
+    pub details: Details,
+}
+
+/// None if missing
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Details {
+    pub album_artist: Option<String>,
+    pub disc: Option<u32>,
+    pub track: Option<u32>,
+    pub duration: Option<Duration>,
 }
 
 /// Calls `done` on this thread for each file, in the given order. Stops at its first error.
@@ -73,9 +84,11 @@ fn without_panic<T>(read: impl FnOnce() -> anyhow::Result<T> + UnwindSafe) -> an
 }
 
 fn read(path: &Path) -> anyhow::Result<Tags> {
-    let file = match parse(path, false, true) {
+    let file = match parse(path, true, true).or_else(|error| match parse(path, false, true)? {
         // Without looking for audio, anything is accepted as an MP3 file without tags
-        Ok(file) if file.tags().is_empty() && file.file_type() == FileType::Mpeg => parse(path, true, true)?,
+        file if file.tags().is_empty() && file.file_type() == FileType::Mpeg => Err(error),
+        file => Ok(file),
+    }) {
         Ok(file) => file,
         // Strange tags are no reason to leave out a file which can be played. Compressed ones for instance aren't
         // supported, see Cargo.toml.
@@ -96,7 +109,19 @@ fn read(path: &Path) -> anyhow::Result<Tags> {
     if title.is_empty() {
         title = clean(&path.file_stem().unwrap_or_default().to_string_lossy());
     }
+    // Written as 3, 03 or 3/12
+    let number = |key| {
+        let text = get(key);
+        text.split('/').next()?.trim().parse().ok().filter(|&number| number > 0)
+    };
+    let duration = file.properties().duration();
     Ok(Tags {
+        details: Details {
+            album_artist: Some(get(ItemKey::AlbumArtist)).filter(|artist| !artist.is_empty()),
+            disc: number(ItemKey::DiscNumber),
+            track: number(ItemKey::TrackNumber),
+            duration: Some(duration).filter(|duration| !duration.is_zero()),
+        },
         artist: get(ItemKey::TrackArtist),
         album: get(ItemKey::AlbumTitle),
         title,

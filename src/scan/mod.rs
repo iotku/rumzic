@@ -26,6 +26,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub added: usize,
+    /// Tracks added by genMusicSQLiteDB or an older version, whose length and track number were read now
+    pub completed: usize,
     pub errors: usize,
     pub removed: usize,
     /// Tracks in the database afterwards
@@ -35,7 +37,8 @@ pub struct Summary {
 /// Updates the database, replacing it atomically so a running bot is never affected. `progress` receives a line for
 /// each file which was added, removed or could not be read.
 ///
-/// Tracks which are already in the database keep their ID and aren't read again, so changed tags aren't noticed.
+/// Tracks which are already in the database keep their ID and aren't read again, so changed tags aren't noticed. Only
+/// details which older versions didn't store are added.
 ///
 /// A database describes a single root: tracks from any other root, or stored with another `trim` or `prefix`, count as
 /// removed. So do those below a subdirectory which is an empty mount point; only a root without any music is recognized
@@ -74,6 +77,12 @@ pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<
             gone.push(row);
         }
     }
+    let detailed = working.detailed()?;
+    let incomplete: Vec<_> = found
+        .files
+        .iter()
+        .filter(|file| known.contains(file.stored.as_bytes()) && !detailed.contains(&file.stored))
+        .collect();
     let new: Vec<_> = found
         .files
         .iter()
@@ -92,6 +101,14 @@ pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<
         }
         Ok(())
     })?;
+    tags::read_all(&incomplete, |file, tags| {
+        // It may still be playable, and there's another chance next time
+        if let Ok(tags) = tags {
+            changes.set_details(&tags.details, &file.stored)?;
+            report.completed(&file.stored);
+        }
+        Ok(())
+    })?;
     for row in gone {
         changes.remove(row.id)?;
         report.removed(&String::from_utf8_lossy(&row.path));
@@ -103,7 +120,7 @@ pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<
     if total == 0 && !rows.is_empty() {
         bail!("none of the files could be read, so all tracks would have been removed. The database was not changed");
     }
-    if summary.added > 0 || summary.removed > 0 || working.schema_changed() {
+    if summary.added > 0 || summary.completed > 0 || summary.removed > 0 || working.schema_changed() {
         working.publish(&location)?;
     }
     Ok(summary)
@@ -119,6 +136,11 @@ impl Report<'_> {
     fn added(&mut self, path: &str) {
         self.summary.added += 1;
         self.line("Added", path);
+    }
+
+    fn completed(&mut self, path: &str) {
+        self.summary.completed += 1;
+        self.line("Completed", path);
     }
 
     fn removed(&mut self, path: &str) {

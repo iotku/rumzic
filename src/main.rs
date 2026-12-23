@@ -6,9 +6,10 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
-use rumzic::{app, mumble, scan};
+use rumzic::{app, mumble, scan, web};
 
 const DEFAULT_SERVER: &str = "localhost:64738";
+const DEFAULT_WEB: &str = "127.0.0.1:8080";
 const DEFAULT_USERNAME: &str = "rumzic";
 
 /// A music bot for Mumble servers. Options are also read from the environment and a .env file.
@@ -61,6 +62,12 @@ struct RunArgs {
     /// List of allowed URLs
     #[arg(long, env = "MUMZIC_WHITELIST", default_value = "whitelist.txt", value_parser = path_parser())]
     whitelist: PathBuf,
+    /// Address of the web interface, empty to disable it
+    #[arg(long, env = "MUMZIC_WEB", default_value = DEFAULT_WEB)]
+    web: String,
+    /// Password for the web interface. Prefer the environment variable, as other users can see arguments.
+    #[arg(long, env = "MUMZIC_WEB_PASSWORD", hide_env_values = true)]
+    web_password: Option<String>,
 }
 
 #[derive(Args)]
@@ -137,6 +144,10 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         data_dir: path_or(args.data_dir, "."),
         media_db: non_empty_path(args.media_db),
         whitelist: path_or(args.whitelist, "whitelist.txt"),
+        web: non_empty(Some(args.web)).map(|address| web::Options {
+            address,
+            password: non_empty(args.web_password),
+        }),
     };
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(app::run(options));
@@ -167,8 +178,8 @@ fn scan(args: ScanArgs) -> anyhow::Result<()> {
     };
     let summary = scan::run(&options, &mut |line| println!("{line}"))?;
     println!(
-        "Added: {} Error: {} Removed: {} Total: {}",
-        summary.added, summary.errors, summary.removed, summary.total
+        "Added: {} Completed: {} Error: {} Removed: {} Total: {}",
+        summary.added, summary.completed, summary.errors, summary.removed, summary.total
     );
     Ok(())
 }

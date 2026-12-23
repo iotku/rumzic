@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio::sync::{oneshot, watch};
 
 use super::*;
-use crate::types::{NowPlaying, SearchResults, StreamControl, StreamEnd, TrackId};
+use crate::types::{MAX_QUEUE, NowPlaying, PlayerState, SearchResults, Status, StreamControl, StreamEnd, TrackId};
 
 const PLAYED: StreamEnd = StreamEnd {
     played: Duration::from_secs(1),
@@ -18,10 +18,15 @@ struct FakeStream {
     /// None once it has ended
     ended: Option<oneshot::Sender<StreamEnd>>,
     volume: f32,
+    played: Duration,
+    /// Only for stations
+    title: Option<watch::Sender<Option<String>>>,
 }
 
 #[derive(Default)]
 struct State {
+    /// Paths of tracks to be downloaded in advance, `-` for None
+    preloads: Vec<String>,
     streams: Vec<FakeStream>,
     said: Vec<String>,
     comments: Vec<String>,
@@ -83,6 +88,8 @@ impl StreamFactory for FakeStreams {
             name: track.path.clone(),
             ended,
             volume,
+            played: Duration::ZERO,
+            title: None,
         });
         let index = state.streams.len() - 1;
         Ok(Box::new(FakeControl {
@@ -90,12 +97,33 @@ impl StreamFactory for FakeStreams {
             index,
         }))
     }
+
+    fn start_station(
+        &self,
+        station: &Station,
+        volume: f32,
+        ended: oneshot::Sender<StreamEnd>,
+        title: watch::Sender<Option<String>>,
+    ) -> Result<Box<dyn StreamControl>, UserError> {
+        let control = self.start(&track(&station.url), volume, ended)?;
+        self.0.state.lock().unwrap().streams.last_mut().unwrap().title = Some(title);
+        Ok(control)
+    }
+
+    fn preload(&self, track: Option<&Track>) {
+        let path = track.map_or("-", |track| &track.path).to_owned();
+        self.0.state.lock().unwrap().preloads.push(path);
+    }
 }
 
 #[async_trait]
 impl StreamControl for FakeControl {
     fn set_volume(&self, volume: f32) {
         self.fake.0.state.lock().unwrap().streams[self.index].volume = volume;
+    }
+
+    fn played(&self) -> Duration {
+        self.fake.0.state.lock().unwrap().streams[self.index].played
     }
 
     async fn stop(self: Box<Self>) {
@@ -148,6 +176,9 @@ impl Announcer for Fake {
         }
         format!("now playing {}", now_playing.track.path)
     }
+    fn render_station(&self, station: &Station, title: Option<&str>) -> String {
+        format!("station {} {}", station.url, title.unwrap_or("-"))
+    }
 }
 
 struct Harness {
@@ -156,10 +187,7 @@ struct Harness {
 }
 
 fn track(name: &str) -> Track {
-    Track {
-        path: name.into(),
-        human: name.into(),
-    }
+    Track::new(name, name)
 }
 
 fn tracks(names: &str) -> Vec<Track> {
@@ -388,10 +416,7 @@ async fn unplayable_tracks_are_skipped() {
 async fn titles_are_escaped() {
     let h = Harness::new();
     h.player
-        .enqueue(vec![Track {
-            path: "missing".into(),
-            human: "<img src=\"x\"> & 'y'".into(),
-        }])
+        .enqueue(vec![Track::new("missing", "<img src=\"x\"> & 'y'")])
         .await;
     let said = h.said();
     assert!(
@@ -894,6 +919,17 @@ async fn commands_without_task() {
     let player = Player {
         commands,
         volume: watch::channel(0.5).1,
+        state: watch::channel(Arc::new(PlayerState {
+            status: Status::Stopped,
+            elapsed: Duration::ZERO,
+            measured: tokio::time::Instant::now(),
+            queue: Vec::new(),
+            station: None,
+            station_title: None,
+            shuffle: false,
+            volume: 0.5,
+        }))
+        .1,
     };
     player.enqueue(tracks("a")).await;
     player.disconnected().await;
@@ -908,4 +944,293 @@ async fn commands_without_task() {
     assert!(player.remaining().await.is_empty());
     assert_eq!(player.volume().await, 0.5);
     assert!(player.shutdown().await.is_empty());
+}
+
+impl Harness {
+    /// Lets time pass while the current stream is playing
+    async fn play_for(&self, seconds: u64) {
+        for _ in 0..seconds * 4 {
+            tokio::time::sleep(TICK).await;
+            if let Some(stream) = self.fake.state.lock().unwrap().streams.last_mut() {
+                stream.played += TICK;
+            }
+        }
+    }
+
+    fn preloads(&self) -> String {
+        std::mem::take(&mut self.fake.state.lock().unwrap().preloads).join(" ")
+    }
+
+    fn set_title(&self, title: &str) {
+        let state = self.fake.state.lock().unwrap();
+        let sender = state.streams.last().unwrap().title.as_ref().unwrap();
+        sender.send_replace(Some(title.into()));
+    }
+
+    fn fail(&self) {
+        let index = self.fake.state.lock().unwrap().streams.len() - 1;
+        self.fake.end(index, StreamEnd::default());
+    }
+
+    async fn ids(&self, names: &str) -> HashSet<TrackId> {
+        let items = self.player.remaining().await.into_iter();
+        items
+            .filter(|item| names.split_whitespace().any(|name| name == item.track.path))
+            .map(|item| item.id)
+            .collect()
+    }
+
+    async fn id(&self, name: &str) -> TrackId {
+        self.ids(name).await.into_iter().next().unwrap()
+    }
+
+    async fn tune(&self, url: &str) {
+        self.player.play_station(station(url)).await.unwrap();
+    }
+}
+
+const TICK: Duration = Duration::from_millis(250);
+
+fn station(url: &str) -> Station {
+    Station {
+        url: url.into(),
+        ..Station::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn adding_several_tracks() {
+    let h = Harness::new();
+    assert_eq!(h.player.add(tracks("a b"), Position::End).await, 2);
+    expect!(h, "a", true);
+    h.player.add(tracks("x y"), Position::Next).await;
+    assert_eq!(h.remaining().await, "a x y b");
+    h.player.add(tracks("m n"), Position::Now).await;
+    expect!(h, "a m", true);
+    assert_eq!(h.remaining().await, "m n x y b");
+
+    let many = (0..MAX_QUEUE).map(|n| track(&n.to_string())).collect();
+    assert_eq!(h.player.add(many, Position::End).await, MAX_QUEUE - 5);
+    assert_eq!(h.player.add(tracks("z"), Position::Now).await, 0);
+    expect!(h, "a m", true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_tracks() {
+    let h = Harness::new();
+    h.enqueue("a b c d e").await;
+    h.player.remove(h.ids("b d").await).await;
+    expect!(h, "a", true);
+    assert_eq!(h.remaining().await, "a c e");
+    h.player.remove(h.ids("a c").await).await;
+    expect!(h, "a e", true);
+    h.player.remove(h.ids("e").await).await;
+    expect!(h, "a e", false);
+    assert_eq!(
+        (h.remaining().await.as_str(), h.comment().as_str()),
+        ("", "Not Playing.")
+    );
+
+    h.enqueue("f g h").await;
+    h.player.clear().await;
+    assert_eq!(h.remaining().await, "f");
+    h.player.stop().await;
+    h.player.remove(h.ids("f").await).await;
+    h.enqueue("i").await;
+    expect!(h, "a e f i", true);
+    h.player.stop().await;
+    h.player.clear().await;
+    assert_eq!(h.remaining().await, "");
+    h.player.resume().await;
+    expect!(h, "a e f i", false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_the_current_track_continues_shuffling() {
+    let h = Harness::new();
+    h.set_randoms(&["r1", "r1", "r2"]);
+    h.player.enable_radio().await.unwrap();
+    expect!(h, "r1", true);
+    h.player.remove(h.ids("r1").await).await;
+    expect!(h, "r1 r2", true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reordering_and_jumping() {
+    let h = Harness::new();
+    h.enqueue("a b c d").await;
+    let before = h.id("b").await;
+    h.player.move_before(h.ids("d").await, Some(before)).await;
+    assert_eq!(h.remaining().await, "a d b c");
+    let c = h.id("c").await;
+    assert!(h.player.jump_to(c).await);
+    expect!(h, "a c", true);
+    assert_eq!(h.remaining().await, "c d b");
+    assert!(!h.player.jump_to(TrackId(12345)).await);
+    expect!(h, "a c", true);
+    assert!(h.player.jump_to(c).await, "can't start over");
+    expect!(h, "a c c", true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_track_is_preloaded() {
+    let h = Harness::new();
+    h.enqueue("a b c").await;
+    h.play_for(29).await;
+    assert_eq!(h.preloads(), "");
+    h.play_for(3).await;
+    assert_eq!(h.preloads(), "b");
+    h.play_for(60).await;
+    assert_eq!(h.preloads(), "", "downloaded again");
+
+    // Only once it's clear which track will be next
+    for name in ["c", "b", "c"] {
+        let first = h.player.remaining().await[1].id;
+        h.player.move_before(h.ids(name).await, Some(first)).await;
+        h.play_for(2).await;
+    }
+    assert_eq!(h.preloads(), "");
+    h.play_for(5).await;
+    assert_eq!(h.preloads(), "c");
+
+    h.player.skip(1).await;
+    h.play_for(20).await;
+    assert_eq!(h.preloads(), "", "skipping downloads everything");
+    h.play_for(12).await;
+    assert_eq!(h.preloads(), "b");
+    h.player.remove(h.ids("b").await).await;
+    h.play_for(1).await;
+    assert_eq!(h.preloads(), "-", "removed track is still downloaded");
+    h.enqueue("d").await;
+    h.play_for(6).await;
+    assert_eq!(h.preloads(), "d");
+    h.player.stop().await;
+    assert_eq!(h.preloads(), "-");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stations_interrupt_the_queue() {
+    let h = Harness::new();
+    h.enqueue("a b").await;
+    h.tune("s1").await;
+    expect!(h, "a s1", true);
+    assert_eq!(h.remaining().await, "a b");
+    h.play_for(40).await;
+    assert_eq!(h.preloads(), "");
+    assert_eq!(h.player.add(tracks("c"), Position::End).await, 1);
+    h.enqueue_next("x").await;
+    h.tune("s2").await;
+    expect!(h, "a s1 s2", true);
+
+    // Each of these returns to the queue, beginning the interrupted track again
+    assert_eq!(h.player.skip(1).await.skipped, 1);
+    expect!(h, "a s1 s2 a", true);
+    h.tune("s").await;
+    h.player.resume().await;
+    expect!(h, "a s1 s2 a s a", true);
+    h.tune("s").await;
+    h.player.jump_to(h.id("c").await).await;
+    expect!(h, "a s1 s2 a s a s c", true);
+    h.tune("s").await;
+    h.player.stop().await;
+    expect!(h, "a s1 s2 a s a s c s", false);
+    assert_eq!(h.comment(), "Not Playing.");
+    assert_eq!(h.player.state().borrow().station, None);
+
+    assert!(h.player.play_station(station("missing")).await.is_err());
+    idle().await;
+    let state = h.player.state().borrow().clone();
+    assert_eq!((state.status, &state.station), (Status::Stopped, &None));
+}
+
+impl Harness {
+    async fn enqueue_next(&self, name: &str) {
+        self.player.enqueue_next(track(name)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stations_are_announced_with_their_title() {
+    let h = Harness::new();
+    h.tune("s").await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.said().is_empty(), "announced without any audio");
+    h.play_for(5).await;
+    assert_eq!(h.said(), ["station s -"]);
+    h.set_title("A");
+    h.play_for(2).await;
+    h.set_title("B");
+    h.play_for(1).await;
+    assert_eq!(h.player.state().borrow().station_title.as_deref(), Some("B"));
+    h.play_for(20).await;
+    assert_eq!(h.said(), ["station s -", "station s B"]);
+    assert_eq!(h.comment(), "station s B");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stations_are_tuned_in_again() {
+    let h = Harness::new();
+    h.enqueue("a").await;
+    h.tune("s").await;
+    h.play_for(70).await;
+    for _ in 0..5 {
+        h.fail();
+        idle().await;
+        assert_eq!(h.player.state().borrow().status, Status::Loading);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    expect!(h, "a s s s s s s", true);
+    h.fail();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    expect!(h, "a s s s s s s", false);
+    assert_eq!(h.said_count("could not be played"), 1);
+    assert_eq!(h.remaining().await, "a", "the queue has changed");
+
+    // Stopping while waiting
+    h.tune("t").await;
+    h.fail();
+    idle().await;
+    h.player.stop().await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    expect!(h, "a s s s s s s t", false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stations_survive_disconnects() {
+    let h = Harness::new();
+    h.enqueue("a").await;
+    h.tune("s").await;
+    h.player.disconnected().await;
+    expect!(h, "a s", false);
+    h.player.reconnected().await;
+    expect!(h, "a s s", true);
+    h.player.disconnected().await;
+    h.player.resume().await;
+    h.player.reconnected().await;
+    expect!(h, "a s s a", true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn state_is_published() {
+    let h = Harness::with_queue("a b");
+    let mut receiver = h.player.state();
+    assert_eq!(receiver.borrow_and_update().queue.len(), 2);
+    h.player.resume().await;
+    receiver.changed().await.unwrap();
+    assert_eq!(receiver.borrow_and_update().status, Status::Loading);
+    h.play_for(2).await;
+    let state = receiver.borrow_and_update().clone();
+    assert_eq!(state.status, Status::Playing);
+    h.play_for(20).await;
+    assert!(!receiver.has_changed().unwrap(), "nothing happened");
+    tokio::time::sleep(Duration::from_secs(3)).await; // without any audio
+    assert!(receiver.has_changed().unwrap());
+    let late = receiver.borrow_and_update().elapsed;
+    assert!((21..24).contains(&late.as_secs()), "{late:?}");
+    h.player.set_volume(0.7).await;
+    assert_eq!(receiver.borrow_and_update().volume, 0.7);
+    h.set_randoms(&["r"]);
+    h.player.enable_radio().await.unwrap();
+    idle().await;
+    assert!(receiver.borrow_and_update().shuffle);
 }

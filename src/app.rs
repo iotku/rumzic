@@ -14,8 +14,10 @@ use crate::chat::{self, Dispatcher};
 use crate::library::Library;
 use crate::mumble::{self, Client, Disconnect, Event};
 use crate::player::{self, Player};
+use crate::stations::Stations;
 use crate::store::{self, Config, ConfigStore};
-use crate::types::{Admin, Announcer, NowPlaying, Playback, Server, UserError};
+use crate::types::{Admin, Announcer, NowPlaying, Playback, Server, Station, UserError};
+use crate::web;
 use crate::ytdlp::YtDlp;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -36,11 +38,14 @@ pub struct Options {
     /// Overrides the path in the configuration database
     pub media_db: Option<PathBuf>,
     pub whitelist: PathBuf,
+    /// None to disable the web interface
+    pub web: Option<web::Options>,
 }
 
 /// Runs the bot until it's told to stop, kicked or banned. Anything else is an error.
-pub async fn run(options: Options) -> anyhow::Result<()> {
+pub async fn run(mut options: Options) -> anyhow::Result<()> {
     let mut signals = Signals::new()?;
+    let web = options.web.take();
     let (mut bot, mut events) = tokio::task::spawn_blocking({
         let runtime = tokio::runtime::Handle::current();
         move || {
@@ -58,8 +63,12 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         bot.data_dir.clone(),
         bot.hostname.clone(),
     ));
+    let web = web.map(|options| tokio::spawn(web::serve(options, bot.web.clone())));
     let result = bot.stay_connected(&mut events, &mut signals).await;
     watcher.abort();
+    if let Some(web) = web {
+        web.abort();
+    }
     autosave.abort();
     // Must not write any older state once we've saved the final one
     let _ = autosave.await;
@@ -123,6 +132,7 @@ struct Bot {
     dispatcher: Dispatcher,
     library: Library,
     settings: Arc<Settings>,
+    web: web::Dependencies,
     data_dir: PathBuf,
     hostname: String,
 }
@@ -143,10 +153,7 @@ impl Bot {
         let lookup = Arc::new(YtDlp::new(options.whitelist));
         let player = Player::spawn(
             player::Dependencies {
-                streams: Arc::new(Streams {
-                    sink: Arc::new(client.clone()),
-                    lookup: lookup.clone(),
-                }),
+                streams: Arc::new(Streams::new(Arc::new(client.clone()), lookup.clone())),
                 catalog: Arc::new(library.clone()),
                 announcer: Arc::new(Channel {
                     client: client.clone(),
@@ -176,12 +183,19 @@ impl Bot {
             prefix,
             max_lines,
         );
+        let web = web::Dependencies {
+            player: player.clone(),
+            library: library.clone(),
+            lookup: settings.lookup.clone(),
+            stations: Arc::new(Stations::open(&options.data_dir)?),
+        };
         let bot = Bot {
             client,
             player,
             dispatcher,
             library,
             settings,
+            web,
             data_dir: options.data_dir,
             hostname,
         };
@@ -323,6 +337,10 @@ impl Announcer for Channel {
             limit => limit.min(MAX_ANNOUNCEMENT),
         };
         chat::render_now_playing(self.lookup.as_ref(), now_playing, max_length).await
+    }
+
+    fn render_station(&self, station: &Station, title: Option<&str>) -> String {
+        chat::render_station(station, title)
     }
 }
 

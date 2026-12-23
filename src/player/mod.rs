@@ -5,12 +5,16 @@ mod list;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::types::{Announcer, Catalog, Playback, QueueItem, Skipped, StreamFactory, Track, UserError};
+use crate::types::{
+    Announcer, Catalog, Playback, PlayerState, Position, QueueItem, Skipped, Station, StreamFactory, Track, TrackId,
+    UserError,
+};
 use actor::{Actor, Command};
 
 /// Everyone waits for the reply to their command, so there are never more than a few.
@@ -27,6 +31,7 @@ pub struct Dependencies {
 pub struct Player {
     commands: mpsc::Sender<Command>,
     volume: watch::Receiver<f32>,
+    state: watch::Receiver<Arc<PlayerState>>,
 }
 
 impl Player {
@@ -34,8 +39,55 @@ impl Player {
     pub fn spawn(dependencies: Dependencies, volume: f32, tracks: Vec<Track>) -> Player {
         let (commands, receiver) = mpsc::channel(COMMAND_BUFFER);
         let (volume_sender, volume) = watch::channel(volume);
-        tokio::spawn(Actor::new(dependencies, volume_sender, tracks).run(receiver));
-        Player { commands, volume }
+        let (actor, state) = Actor::new(dependencies, volume_sender, tracks);
+        tokio::spawn(actor.run(receiver));
+        Player {
+            commands,
+            volume,
+            state,
+        }
+    }
+
+    /// Changes whenever anything about the player does, except for the position within a track.
+    pub fn state(&self) -> watch::Receiver<Arc<PlayerState>> {
+        self.state.clone()
+    }
+
+    /// Adds as many tracks as there's space for, and returns how many that were. Unlike the functions of `Playback`
+    /// this doesn't end internet radio, unless the tracks are to be played now.
+    pub async fn add(&self, tracks: Vec<Track>, position: Position) -> usize {
+        self.request(|reply| Command::Add(tracks, position, reply))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Continues with the next track if this includes the current one.
+    pub async fn remove(&self, ids: HashSet<TrackId>) {
+        self.request(|reply| Command::Remove(ids, reply)).await;
+    }
+
+    /// Removes everything except for the track which is playing.
+    pub async fn clear(&self) {
+        self.request(Command::Clear).await;
+    }
+
+    /// Moves tracks in front of another one, or to the end.
+    pub async fn move_before(&self, ids: HashSet<TrackId>, before: Option<TrackId>) {
+        self.request(|reply| Command::Move(ids, before, reply)).await;
+    }
+
+    /// Plays a track of the queue in place of the current one. Returns whether it exists.
+    pub async fn jump_to(&self, id: TrackId) -> bool {
+        self.request(|reply| Command::JumpTo(id, reply))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Plays a station until it's stopped or something else is played. The queue is kept.
+    pub async fn play_station(&self, station: Station) -> Result<(), UserError> {
+        self.request(|reply| Command::PlayStation(station, reply))
+            .await
+            .unwrap_or_else(|| Err(UserError::new("the player has been shut down")))
     }
 
     /// Stops the current stream because the connection was lost, remembering whether something was playing. Until

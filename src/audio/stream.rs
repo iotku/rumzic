@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use tracing::{debug, warn};
 
 use super::pacer::{self, Outcome, Shared};
-use super::process::{self, Process, Source};
+use super::process::{self, Process, Source, Spawned};
 use crate::types::{AudioSink, StreamControl, StreamEnd, UserError};
 
 /// How long a stream may go without receiving any audio
@@ -31,6 +31,10 @@ pub struct Stream {
 impl StreamControl for Stream {
     fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
+    }
+
+    fn played(&self) -> Duration {
+        self.shared.played()
     }
 
     async fn stop(mut self: Box<Self>) {
@@ -66,9 +70,10 @@ pub fn start(
     stall_timeout: Duration,
     ended: oneshot::Sender<StreamEnd>,
 ) -> Result<Stream, UserError> {
-    let (processes, stdout) = process::spawn(&source)?;
+    let source_name = format!("{source:?}");
+    let spawned = process::spawn(source)?;
     #[cfg(test)]
-    let pids = processes.iter().filter_map(Process::id).collect();
+    let pids = spawned.processes.iter().filter_map(Process::id).collect();
 
     let shared = Arc::new(Shared::new(volume));
     let (outcome_sender, outcome) = oneshot::channel();
@@ -85,12 +90,12 @@ pub fn start(
 
     let guard = StopOnDrop(shared.clone());
     let supervisor = tokio::spawn(async move {
-        let end = supervise(processes, stdout, &guard.0, outcome).await;
+        let end = supervise(spawned, &guard.0, outcome).await;
         match &end.error {
             // Being stopped isn't worth a warning
-            Some(error) if guard.0.is_stopped() => debug!("Playback of {source:?} ended: {error}"),
-            Some(error) => warn!("Playback of {source:?} failed: {error}"),
-            None => debug!("Played {:?} of {source:?}", end.played),
+            Some(error) if guard.0.is_stopped() => debug!("Playback of {source_name} ended: {error}"),
+            Some(error) => warn!("Playback of {source_name} failed: {error}"),
+            None => debug!("Played {:?} of {source_name}", end.played),
         }
         let _ = ended.send(end);
     });
@@ -102,15 +107,22 @@ pub fn start(
     })
 }
 
-async fn supervise(
-    mut processes: Vec<Process>,
-    stdout: ChildStdout,
-    shared: &Shared,
-    mut thread: oneshot::Receiver<Outcome>,
-) -> StreamEnd {
+async fn supervise(spawned: Spawned, shared: &Shared, mut thread: oneshot::Receiver<Outcome>) -> StreamEnd {
+    let Spawned {
+        mut processes,
+        stdout,
+        feed,
+    } = spawned;
+    let mut feed_error = None;
+    let feeding = async {
+        if let Some((feed, stdin)) = feed {
+            let downloader = processes.split_last_mut().and_then(|(_, others)| others.first_mut());
+            feed_error = feed.run(stdin, downloader).await.err();
+        }
+    };
     let mut outcome = tokio::select! {
         outcome = &mut thread => Some(thread_outcome(outcome)),
-        () = pump(stdout, shared) => None,
+        _ = async { tokio::join!(pump(stdout, shared), feeding) } => None,
     };
     if matches!(outcome, None | Some(Outcome::Finished)) {
         // There's no more output, so they should exit on their own, which tells whether they were successful
@@ -139,6 +151,7 @@ async fn supervise(
     };
     let played = shared.played();
     let error = match outcome {
+        Outcome::Finished if feed_error.is_some() => feed_error,
         Outcome::Finished if !failures.is_empty() => Some(failures.join("; ")),
         Outcome::Finished if played.is_zero() => Some(with_stderr("There is no audio", &processes)),
         Outcome::Finished => None,

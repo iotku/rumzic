@@ -9,10 +9,12 @@ use tracing::{debug, warn};
 
 use super::artwork;
 use super::html::{escape, length, truncate};
-use crate::types::{Lookup, NowPlaying};
+use crate::types::{Lookup, NowPlaying, Station};
 use crate::ytdlp::is_url;
 
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(45);
+
+const MAX_STATION_TEXT: usize = 300;
 
 /// A link is left out if there would be less space than this for the title
 const MIN_TITLE_LENGTH: usize = 20;
@@ -29,6 +31,15 @@ pub async fn render(lookup: &dyn Lookup, now_playing: &NowPlaying, max_length: u
         .await
         .unwrap_or_default();
     format!("{BEFORE_ARTWORK}{artwork}{after_artwork}")
+}
+
+pub fn render_station(station: &Station, title: Option<&str>) -> String {
+    let row = |text: &str| format!("<tr><td>{}</td></tr>", escape(&truncate(text, MAX_STATION_TEXT)));
+    let title = title.map(row).unwrap_or_default();
+    let genre = Some(&station.genre).filter(|genre| !genre.is_empty());
+    let genre = genre.map(|genre| row(genre)).unwrap_or_default();
+    let name = escape(&truncate(&station.name, MAX_STATION_TEXT));
+    format!("<h2><u>Now Playing</u></h2><table><tr><td><b>Internet Radio:</b> {name}</td></tr>{title}{genre}</table>")
 }
 
 /// Everything after the artwork. The title is shortened if necessary, None means that even that isn't enough.

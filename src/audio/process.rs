@@ -1,5 +1,6 @@
 //! Runs ffmpeg and yt-dlp.
 
+use std::fmt;
 use std::io::{self, ErrorKind};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,20 +8,26 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tracing::warn;
 
+use super::feed::{self, Feed};
+use super::preload::Download;
 use crate::types::UserError;
 
 const STDERR_TAIL_BYTES: usize = 1000;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Where encoded audio comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     File(String),
+    /// A track which has been, or still is being downloaded
+    Download(Download),
+    Station(feed::Station),
+    /// The address of a HLS playlist, which ffmpeg has to download by itself
+    Hls(String),
     /// A program which writes to its standard output
     Command {
         program: String,
@@ -28,11 +35,36 @@ pub enum Source {
     },
 }
 
-/// Starts the processes for a source, ffmpeg is the last one. Returns them and ffmpeg's output.
-pub fn spawn(source: &Source) -> Result<(Vec<Process>, ChildStdout), UserError> {
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Source::File(path) => write!(f, "{path:?}"),
+            Source::Download(_) => write!(f, "a download"),
+            Source::Station(station) => write!(f, "{:?}", station.url),
+            Source::Hls(url) => write!(f, "{url:?}"),
+            Source::Command { program, args } => write!(f, "{program} {args:?}"),
+        }
+    }
+}
+
+pub struct Spawned {
+    /// ffmpeg is the last one
+    pub processes: Vec<Process>,
+    /// Of ffmpeg
+    pub stdout: ChildStdout,
+    /// Has to be written to ffmpeg's standard input
+    pub feed: Option<(Feed, ChildStdin)>,
+}
+
+/// Starts the processes for a source.
+pub fn spawn(source: Source) -> Result<Spawned, UserError> {
     let mut processes = Vec::new();
     let mut ffmpeg = Command::new("ffmpeg");
-    ffmpeg.env_remove("MUMZIC_PASSWORD"); // none of its business
+    ffmpeg.env_remove("MUMZIC_PASSWORD").env_remove("MUMZIC_WEB_PASSWORD"); // none of its business
+    let mut feed = None;
+    // Downloads are untrusted, and could be playlists which refer to local files or internal servers. This has to be
+    // `pipe:0`, as recent versions use a different protocol for `-`.
+    const FROM_PIPE: [&str; 4] = ["-protocol_whitelist", "pipe", "-i", "pipe:0"];
     ffmpeg.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
     match source {
         Source::File(path) => {
@@ -42,26 +74,41 @@ pub fn spawn(source: &Source) -> Result<(Vec<Process>, ChildStdout), UserError> 
             ffmpeg.arg(format!("file:{path}"));
             ffmpeg.stdin(Stdio::null());
         }
+        Source::Download(download) => {
+            processes.push(download.process);
+            feed = Some(Feed::Download(download.file));
+        }
+        Source::Station(station) => feed = Some(Feed::Station(station)),
+        Source::Hls(url) => {
+            ffmpeg.args(["-protocol_whitelist", "http,https,tcp,tls,crypto", "-i", &url]);
+            ffmpeg.stdin(Stdio::null());
+        }
         Source::Command { program, args } => {
             let (reader, writer) =
                 io::pipe().map_err(|err| UserError::new(format!("Couldn't create a pipe: {err}")))?;
-            let mut command = Command::new(program);
-            command.env_remove("MUMZIC_PASSWORD");
+            let mut command = Command::new(&program);
+            command.env_remove("MUMZIC_PASSWORD").env_remove("MUMZIC_WEB_PASSWORD");
             command.args(args).stdin(Stdio::null()).stdout(writer);
-            processes.push(Process::spawn(command, program)?);
-            // Downloads are untrusted, and could be playlists which refer to local files or internal servers. This has
-            // to be `pipe:0`, as recent versions use a different protocol for `-`.
-            ffmpeg.args(["-protocol_whitelist", "pipe", "-i", "pipe:0"]);
+            processes.push(Process::spawn(command, &program)?);
+            ffmpeg.args(FROM_PIPE);
             ffmpeg.stdin(reader);
         }
+    }
+    if feed.is_some() {
+        ffmpeg.args(FROM_PIPE).stdin(Stdio::piped());
     }
     ffmpeg.args(["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]);
     ffmpeg.stdout(Stdio::piped());
     let mut ffmpeg = Process::spawn(ffmpeg, "ffmpeg")?;
     let stdout = ffmpeg.child.stdout.take();
+    let feed = feed.zip(ffmpeg.child.stdin.take());
     processes.push(ffmpeg);
     let stdout = stdout.ok_or_else(|| UserError::new("ffmpeg has no output"))?;
-    Ok((processes, stdout))
+    Ok(Spawned {
+        processes,
+        stdout,
+        feed,
+    })
 }
 
 /// A process and all of its descendants, which are killed when this is dropped.
@@ -79,7 +126,7 @@ pub struct Process {
 impl Process {
     /// Consumes the command, as that holds our copies of the pipes. Each end has to be closed for the other process to
     /// notice when its peer is gone.
-    fn spawn(mut command: Command, name: &str) -> Result<Self, UserError> {
+    pub fn spawn(mut command: Command, name: &str) -> Result<Self, UserError> {
         command.stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
         let mut child = command.spawn().map_err(|err| match err.kind() {
             ErrorKind::NotFound => UserError::new(format!("{name} is not installed")),
@@ -111,15 +158,24 @@ impl Process {
     /// Waits until the process ends by itself. It's not reaped yet, which keeps its ID reserved so that `kill` can't
     /// hit an unrelated process group.
     pub async fn wait_for_exit(&mut self) {
+        while self.exit().is_none() {
+            sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// Whether it was successful, or None if it's still running. Like above it's not reaped yet.
+    pub fn exit(&mut self) -> Option<bool> {
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-        while let Some(pid) = self.group
-            && !self.exited
-        {
-            match waitid(WaitId::Pid(pid), options) {
-                Ok(None) | Err(rustix::io::Errno::INTR) => sleep(POLL_INTERVAL).await,
-                Ok(Some(_)) => self.exited = true,
-                Err(_) => return,
+        let Some(pid) = self.group else {
+            return Some(false);
+        };
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(None) | Err(rustix::io::Errno::INTR) => None,
+            Ok(Some(status)) => {
+                self.exited = true;
+                Some(status.exit_status() == Some(0))
             }
+            Err(_) => Some(false),
         }
     }
 

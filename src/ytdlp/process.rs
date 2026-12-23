@@ -11,17 +11,34 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-const MAX_OUTPUT: usize = 64 * 1024;
+const MAX_LINE: usize = 64 * 1024;
 const MAX_LOGGED_ERRORS: usize = 1000;
 /// How long to wait for processes and their pipes after killing them
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub struct Output {
+    pub text: String,
+    /// Why the program failed, if it did
+    pub error: Option<String>,
+}
+
 /// Runs a program and returns the first non-empty line it prints, which is empty if there is none. The program and its
 /// children are killed after `limit`, and if the future is dropped.
 pub async fn first_line(program: &Path, args: &[&str], limit: Duration) -> anyhow::Result<String> {
+    let output = run(program, args, limit, MAX_LINE).await?;
+    if let Some(error) = output.error {
+        bail!("{error}");
+    }
+    let line = output.text.lines().map(str::trim).find(|line| !line.is_empty());
+    Ok(line.unwrap_or_default().to_owned())
+}
+
+/// Like `first_line`, but returns up to `max_output` bytes of what it prints, even if it fails.
+pub async fn run(program: &Path, args: &[&str], limit: Duration, max_output: usize) -> anyhow::Result<Output> {
     let mut child = Command::new(program)
         .args(args)
         .env_remove("MUMZIC_PASSWORD") // none of its business
+        .env_remove("MUMZIC_WEB_PASSWORD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -37,7 +54,10 @@ pub async fn first_line(program: &Path, args: &[&str], limit: Duration) -> anyho
     let (mut output, mut errors) = (Vec::new(), Vec::new());
     let status = {
         let mut readers = pin!(async {
-            tokio::join!(read_start(stdout, &mut output), read_end(stderr, &mut errors));
+            tokio::join!(
+                read_start(stdout, &mut output, max_output),
+                read_end(stderr, &mut errors)
+            );
         });
         let mut closed = false;
         let status = timeout(limit, async {
@@ -65,12 +85,10 @@ pub async fn first_line(program: &Path, args: &[&str], limit: Duration) -> anyho
         bail!("timed out after {limit:?}: {errors}");
     };
     let status = status.context("can't wait for process")?;
-    if !status.success() {
-        bail!("{status}: {errors}");
-    }
-    let output = String::from_utf8_lossy(&output);
-    let line = output.lines().map(str::trim).find(|line| !line.is_empty());
-    Ok(line.unwrap_or_default().to_owned())
+    Ok(Output {
+        text: String::from_utf8_lossy(&output).into_owned(),
+        error: (!status.success()).then(|| format!("{status}: {errors}")),
+    })
 }
 
 /// Kills all processes of a group when dropped.
@@ -92,10 +110,10 @@ impl Drop for ProcessGroup {
 }
 
 /// Reads everything, but only keeps the beginning.
-async fn read_start(mut pipe: impl AsyncRead + Unpin, kept: &mut Vec<u8>) {
+async fn read_start(mut pipe: impl AsyncRead + Unpin, kept: &mut Vec<u8>, limit: usize) {
     let mut buffer = [0; 4096];
     while let Ok(length @ 1..) = pipe.read(&mut buffer).await {
-        kept.extend_from_slice(&buffer[..length.min(MAX_OUTPUT - kept.len())]);
+        kept.extend_from_slice(&buffer[..length.min(limit - kept.len())]);
     }
 }
 

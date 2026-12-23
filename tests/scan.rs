@@ -210,7 +210,8 @@ fn adds_and_removes_with_stable_ids() {
             added: 1,
             removed: 1,
             total: 3,
-            errors: 0
+            errors: 0,
+            completed: 0,
         }
     );
     let path = |name| setup.file(name).to_str().unwrap().to_owned();
@@ -269,7 +270,8 @@ fn corrupt_files_are_reported() {
             added: 1,
             errors: 5,
             removed: 0,
-            total: 4
+            total: 4,
+            completed: 0,
         },
         "{lines:#?}"
     );
@@ -328,7 +330,7 @@ fn unreadable_directories_keep_their_tracks() {
                 errors: 1,
                 removed: 1,
                 total: 2,
-                added: 0
+                ..Default::default()
             }
         );
     }
@@ -386,7 +388,8 @@ fn readers_are_not_disturbed() {
             added: 1,
             removed: 1,
             total: 3,
-            errors: 0
+            errors: 0,
+            completed: 0,
         }
     );
     assert!(start.elapsed() < Duration::from_secs(4), "waited for the reader");
@@ -451,7 +454,8 @@ fn killed_scan_leaves_database_intact() {
             added: 1,
             removed: 1,
             total: 3,
-            errors: 0
+            errors: 0,
+            completed: 0,
         }
     );
     setup.assert_clean();
@@ -658,4 +662,39 @@ fn unsupported_tags_are_ignored() {
     let summary = setup.scan();
     assert_eq!((summary.added, summary.errors), (1, 0));
     assert_eq!(setup.rows()[0].3, "a");
+}
+
+#[test]
+fn details_are_added_to_older_databases() {
+    let setup = Setup::new();
+    setup.add("a.flac", Some("A"));
+    setup.add("b.mp3", Some("B"));
+    assert_eq!(setup.scan().completed, 0);
+    let details = || {
+        let connection = Connection::open(&setup.options.db).unwrap();
+        let mut statement = connection
+            .prepare("SELECT duration FROM details ORDER BY path")
+            .unwrap();
+        let durations = statement.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+        durations.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let durations = details();
+    assert!(
+        durations.len() == 2 && durations.iter().all(|duration| (90..200).contains(duration)),
+        "{durations:?}"
+    );
+
+    // As genMusicSQLiteDB would leave it
+    let before = setup.rows();
+    Connection::open(&setup.options.db)
+        .unwrap()
+        .execute_batch("DROP TABLE details")
+        .unwrap();
+    let summary = setup.scan();
+    assert_eq!((summary.added, summary.completed, summary.total), (0, 2, 2));
+    assert_eq!((details(), setup.rows()), (durations, before));
+
+    fs::remove_file(setup.options.root.join("a.flac")).unwrap();
+    assert_eq!(setup.scan().completed, 0);
+    assert_eq!(details().len(), 1);
 }

@@ -511,3 +511,166 @@ fn existing_database() {
     println!("{} tracks", library.len());
     assert_eq!(library.random(usize::MAX).unwrap().len(), library.len());
 }
+
+/// Tracks as (path, artist, album, title), and the details of some
+fn tagged() -> Media {
+    let media = Media::missing();
+    let db = media.db();
+    db.execute_batch(schema::CREATE).unwrap();
+    db.execute_batch(schema::CREATE_DETAILS).unwrap();
+    for (path, artist, album, title, album_artist, track, duration) in [
+        ("/m/A/One/b.mp3", "A", "One", "Second", "", 2, 2000),
+        ("/m/A/One/a.mp3", "A", "One", "Tenth", "", 10, 1000),
+        ("/m/A/One/c.mp3", "A", "One", "First", "", 1, 1000),
+        ("/m/A/One (flac)/a.flac", "A", "One", "First", "", 1, 1000),
+        ("/m/Mix/1.mp3", "B", "Mix", "x", "", 1, 1000),
+        ("/m/Mix/2.mp3", "C", "Mix", "y_z", "", 2, 1000),
+        ("/m/Duo/1.mp3", "A feat. B", "Duo", "z", "a", 1, 1000),
+        ("/m/Loose/song.mp3", "", "", "", "", 0, 0),
+        ("/m/top.mp3", "D", "", "Top", "", 0, 0),
+    ] {
+        db.execute("INSERT INTO music VALUES (?, ?, ?, ?)", [artist, album, title, path])
+            .unwrap();
+        if duration > 0 {
+            db.execute(
+                "INSERT INTO details VALUES (?, nullif(?, ''), NULL, ?, ?)",
+                rusqlite::params![path, album_artist, track, duration],
+            )
+            .unwrap();
+        }
+    }
+    media
+}
+
+fn files(tracks: &[LocalTrack]) -> String {
+    tracks
+        .iter()
+        .map(|track| track.file.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn browsing_folders() {
+    let library = tagged().library();
+    let top = library.folder(None, 0).unwrap();
+    assert_eq!((top.path.as_str(), top.parent, top.more), ("/m", None, false));
+    let folders: Vec<_> = top
+        .folders
+        .iter()
+        .map(|folder| (folder.name.as_str(), folder.tracks))
+        .collect();
+    assert_eq!(folders, [("A", 4), ("Duo", 1), ("Loose", 1), ("Mix", 2)]);
+    assert_eq!((top.folders[0].path.as_str(), top.folders[0].seconds), ("/m/A", 5.0));
+    assert_eq!(files(&top.tracks), "top.mp3");
+
+    let one = library.folder(Some("/m/A/One"), 0).unwrap();
+    assert_eq!((one.parent.as_deref(), one.folders.len()), (Some("/m/A"), 0));
+    assert_eq!(files(&one.tracks), "a.mp3 b.mp3 c.mp3");
+    for elsewhere in ["/m/A/O", "/etc", "/", "", "/m/../etc", "/m2"] {
+        assert_eq!(library.folder(Some(elsewhere), 0).unwrap().path, "/m", "{elsewhere}");
+    }
+
+    let paths = |folder| {
+        let tracks = library.folder_tracks(folder).unwrap();
+        tracks.into_iter().map(|track| track.path).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths("/m/A/One"),
+        ["/m/A/One/c.mp3", "/m/A/One/b.mp3", "/m/A/One/a.mp3"]
+    );
+    assert_eq!(paths("/m/A").len(), 4);
+    assert_eq!(paths("/m/A/O").len(), 0);
+}
+
+#[test]
+fn top_folder() {
+    for (paths, top, folders) in [
+        (&["/a/x", "/b/x"][..], "/", "a b"),
+        (&["/a/b/x", "/a/b/c/x"], "/a/b", "c"),
+        (&["/a/bc/x", "/a/b/x"], "/a", "b bc"),
+        (&["x", "a/x"], "", "a"),
+        (&["/a/x", "b/x"], "", "/ b"),
+        (&["/x"], "/", ""),
+    ] {
+        let media = Media::missing();
+        media.db().execute_batch(LOOSE).unwrap();
+        for path in paths {
+            media
+                .db()
+                .execute("INSERT INTO music (path) VALUES (?)", [path])
+                .unwrap();
+        }
+        let listing = media.library().folder(None, 0).unwrap();
+        let names: Vec<_> = listing.folders.into_iter().map(|folder| folder.name).collect();
+        assert_eq!(
+            (listing.path.as_str(), names.join(" ").as_str()),
+            (top, folders),
+            "{paths:?}"
+        );
+    }
+}
+
+#[test]
+fn browsing_albums() {
+    let library = tagged().library();
+    let names = |query: &str, artist| {
+        let (albums, more) = library.albums(query, artist, 0).unwrap();
+        assert!(!more);
+        let names = albums
+            .iter()
+            .map(|album| format!("{}:{}:{}", album.name, album.artist, album.tracks));
+        names.collect::<Vec<_>>().join(" ")
+    };
+    // Versions in different folders aren't mixed up
+    assert_eq!(
+        names("", None),
+        "Duo:a:1 Loose::1 m:D:1 Mix:Various Artists:2 One:A:3 One:A:1"
+    );
+    assert_eq!(names("ONE a", None), "One:A:3 One:A:1");
+    assert_eq!(names("c mix", None), "Mix:Various Artists:2");
+    assert_eq!(names("", Some("A")), "Duo:a:1 One:A:3 One:A:1");
+    assert_eq!(names("%", None), "");
+
+    let (albums, _) = library.albums("one", None, 0).unwrap();
+    let tracks = library.album(&albums[0].key).unwrap();
+    assert_eq!(files(&tracks), "c.mp3 b.mp3 a.mp3");
+    let queued = library.album_tracks(&albums[0].key).unwrap();
+    assert_eq!(queued[1].human, "A - Second");
+    assert_eq!(queued[1].duration, Some(Duration::from_secs(2)));
+
+    let (artists, _) = library.artists("", 0).unwrap();
+    let artists: Vec<_> = artists
+        .iter()
+        .map(|artist| (artist.name.as_str(), artist.albums))
+        .collect();
+    assert_eq!(artists, [("", 1), ("A", 3), ("B", 1), ("C", 1), ("D", 1)]);
+}
+
+#[test]
+fn finding_tracks() {
+    let library = tagged().library();
+    let find = |query: &str| files(&library.find(query, 0).unwrap().0);
+    assert_eq!(find("first one"), "c.mp3 a.flac");
+    assert_eq!(find("y_"), "2.mp3");
+    assert_eq!(find("loose"), "song.mp3");
+    assert_eq!(library.find("loose", 0).unwrap().0[0].title, "song.mp3");
+    assert_eq!(
+        library.by_id(1).unwrap().unwrap().duration,
+        Some(Duration::from_secs(2))
+    );
+}
+
+#[test]
+fn large_listings_have_pages() {
+    let media = Media::missing();
+    let titles: Vec<_> = (0..PAGE + 5).map(|number| format!("{number:04}")).collect();
+    create(&media.path, &titles.iter().map(String::as_str).collect::<Vec<_>>());
+    let library = media.library();
+    let first = library.folder(None, 0).unwrap();
+    assert_eq!((first.tracks.len(), first.more), (PAGE, true));
+    let second = library.folder(None, PAGE).unwrap();
+    assert_eq!((second.tracks.len(), second.more), (5, false));
+    assert_eq!(library.find("", PAGE).unwrap().0.len(), 5);
+    assert_eq!(Media::missing().library().folder(None, 0).unwrap(), Listing::default());
+}

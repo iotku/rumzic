@@ -6,11 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::Dependencies;
 use super::html::{escape, truncate};
 use super::table::{Page, Pagers, Table, fit_rows};
-use crate::types::{Catalog, MAX_SEARCH_RESULTS, Track, UserError};
+use crate::types::{Catalog, MAX_QUEUE, MAX_SEARCH_RESULTS, Track, UserError};
 use crate::ytdlp::is_url;
-
-/// How many tracks may be queued before we refuse to add more
-const MAX_QUEUE: usize = 1000;
 
 const HELP: &str = "https://github.com/iotku/rumzic/blob/main/USAGE.md";
 
@@ -220,11 +217,7 @@ impl Context {
             if !lookup.is_allowed(argument) {
                 return Err(UserError::new("URL doesn't meet whitelist"));
             }
-            let human = lookup.title(argument).await?;
-            return Ok(Track {
-                path: argument.to_owned(),
-                human,
-            });
+            return lookup.track(argument).await;
         }
 
         if is_integer(argument) {
@@ -237,8 +230,7 @@ impl Context {
 
         let path = lookup.search(argument).await?;
         // Fails if the video isn't available
-        let human = lookup.title(&path).await?;
-        Ok(Track { path, human })
+        lookup.track(&path).await
     }
 
     /// Like `resolve`, but for commands which start playback. That would be a surprise after `stop`, which doesn't have

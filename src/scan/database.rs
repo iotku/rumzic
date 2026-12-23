@@ -4,6 +4,7 @@
 //! WAL mode, SQLite first gets to finish that. The leftover `-journal` or `-wal` would otherwise be applied to the new
 //! database and destroy it, and there is no way to replace two files atomically.
 
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown};
@@ -12,9 +13,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 
-use super::tags::Tags;
+use super::tags::{Details, Tags};
 use super::with_suffix;
 use crate::library::schema;
 
@@ -173,6 +174,7 @@ impl Working {
             // Copying may have finished what a crashed program was writing
             working.original = Some(Version::new(&fs::metadata(&location.path)?));
         }
+        connection.execute_batch(schema::CREATE_DETAILS)?;
         // It doesn't matter if this file is damaged by a crash, and is synced before it's used
         connection.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;")?;
         working.had_index = connection.query_row(
@@ -197,6 +199,13 @@ impl Working {
         })?;
         rows.collect::<Result<_, _>>()
             .context("cannot read the tracks in the database")
+    }
+
+    /// Paths of the tracks whose details were read
+    pub fn detailed(&self) -> anyhow::Result<HashSet<String>> {
+        let mut statement = self.connection()?.prepare("SELECT path FROM details")?;
+        let paths = statement.query_map([], |row| row.get(0))?;
+        paths.collect::<Result<_, _>>().context("cannot read the details")
     }
 
     pub fn begin(&mut self) -> anyhow::Result<Changes<'_>> {
@@ -288,6 +297,23 @@ impl Changes<'_> {
             .prepare_cached("INSERT INTO music (artist, album, title, path) VALUES (?, ?, ?, ?)")?
             .execute([&tags.artist, &tags.album, &tags.title, path])
             .with_context(|| format!("cannot add {path} to the database"))?;
+        self.set_details(&tags.details, path)
+    }
+
+    pub fn set_details(&self, details: &Details, path: &str) -> anyhow::Result<()> {
+        let duration = details.duration.map(|duration| duration.as_millis() as i64);
+        self.0
+            .prepare_cached(
+                "INSERT OR REPLACE INTO details (path, album_artist, disc, track, duration) VALUES (?, ?, ?, ?, ?)",
+            )?
+            .execute(params![
+                path,
+                details.album_artist,
+                details.disc,
+                details.track,
+                duration
+            ])
+            .with_context(|| format!("cannot add details of {path} to the database"))?;
         Ok(())
     }
 
@@ -302,6 +328,8 @@ impl Changes<'_> {
     pub fn commit(self) -> anyhow::Result<usize> {
         // Adds the index if it was missing, which is possible now that duplicates are removed
         self.0.execute_batch(schema::CREATE)?;
+        self.0
+            .execute("DELETE FROM details WHERE path NOT IN (SELECT path FROM music)", [])?;
         let total: i64 = self.0.query_row("SELECT COUNT(*) FROM music", [], |row| row.get(0))?;
         self.0.commit()?;
         Ok(total.try_into()?)

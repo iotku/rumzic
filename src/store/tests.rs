@@ -13,10 +13,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 }
 
 fn track(path: &str, human: &str) -> Track {
-    Track {
-        path: path.to_owned(),
-        human: human.to_owned(),
-    }
+    Track::new(path, human)
 }
 
 fn mode(path: &Path) -> u32 {
@@ -217,4 +214,18 @@ fn hostname_cannot_escape_directory() {
         assert_eq!(store.load(hostname).unwrap().hostname, hostname);
     }
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn playlists_keep_the_length_of_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let timed = Track {
+        duration: Some(Duration::from_millis(1500)),
+        ..track("/b", "B")
+    };
+    let tracks = [track("/a", "A"), timed];
+    save_playlist(dir.path(), "host", &tracks).unwrap();
+    assert_eq!(load_playlist(dir.path(), "host").unwrap(), tracks);
+    let content = fs::read_to_string(dir.path().join("playlists/host")).unwrap();
+    assert_eq!(content, r#"[["/a","A"],["/b","B",1.5]]"#);
 }

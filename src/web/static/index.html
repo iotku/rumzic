@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rumzic</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" type="module"></script>
+</head>
+<body>
+  <header id="player">
+    <img id="cover" alt="" hidden>
+    <div id="playing">
+      <div id="title">Connecting…</div>
+      <div id="subtitle"></div>
+      <div id="time"><progress id="progress" max="1" value="0" aria-label="Position"></progress><span id="clock"></span></div>
+    </div>
+    <div id="controls">
+      <button id="toggle" type="button">▶ Play</button>
+      <button id="skip" type="button">⏭ Skip</button>
+      <button id="shuffle" type="button" aria-pressed="false" title="Play random local tracks when the queue runs out">⤨ Shuffle</button>
+      <label id="volume-label">Vol <input id="volume" type="range" min="1" max="100"> <output id="volume-value"></output></label>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel" id="library" aria-label="Music">
+      <nav class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="files">Files</button>
+        <button type="button" role="tab" data-tab="albums">Albums</button>
+        <button type="button" role="tab" data-tab="artists">Artists</button>
+        <button type="button" role="tab" data-tab="youtube">YouTube</button>
+        <button type="button" role="tab" data-tab="radio">Radio</button>
+      </nav>
+      <form id="search" role="search">
+        <input id="query" type="search" autocomplete="off" spellcheck="false" aria-label="Search">
+        <button type="submit">Search</button>
+      </form>
+      <div class="heading"></div>
+      <div class="list" role="listbox" aria-multiselectable="true" tabindex="0" aria-label="Music"></div>
+      <div class="status" role="status"></div>
+      <div class="tools">
+        <button type="button" data-action="all">Mark all</button>
+        <button type="button" data-action="now">Play now</button>
+        <button type="button" data-action="next">Play next</button>
+        <button type="button" data-action="add" class="main">Add to queue</button>
+        <button type="button" data-action="new-station" hidden>New station</button>
+        <button type="button" data-action="remove-station" hidden>Delete station</button>
+      </div>
+    </section>
+
+    <section class="panel" id="queue" aria-label="Queue">
+      <div class="heading"></div>
+      <div class="list" role="listbox" aria-multiselectable="true" tabindex="0" aria-label="Queue"></div>
+      <div class="status" role="status"></div>
+      <div class="tools">
+        <button type="button" data-action="all">Mark all</button>
+        <button type="button" data-action="jump">Play</button>
+        <button type="button" data-action="up" aria-label="Move up">▲</button>
+        <button type="button" data-action="down" aria-label="Move down">▼</button>
+        <button type="button" data-action="remove">Remove</button>
+        <button type="button" data-action="clear">Clear</button>
+      </div>
+    </section>
+  </main>
+
+  <footer id="keys"></footer>
+  <div id="message" role="alert" hidden></div>
+
+  <dialog id="help">
+    <h2>Keys</h2>
+    <table>
+      <tr><td><kbd>Tab</kbd></td><td>Switch between the panels</td></tr>
+      <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> <kbd>Home</kbd> <kbd>End</kbd></td><td>Move the cursor</td></tr>
+      <tr><td><kbd>Enter</kbd></td><td>Open a folder or album, add a track, play a station or a track of the queue</td></tr>
+      <tr><td><kbd>Backspace</kbd> <kbd>←</kbd></td><td>Go back up</td></tr>
+      <tr><td><kbd>Space</kbd> <kbd>Insert</kbd></td><td>Mark and move on. <kbd>Shift</kbd> with arrows does so too</td></tr>
+      <tr><td><kbd>+</kbd> <kbd>-</kbd> <kbd>*</kbd></td><td>Mark all, none, or everything which isn't</td></tr>
+      <tr><td><kbd>F2</kbd> <kbd>p</kbd></td><td>Play now, in place of the current track</td></tr>
+      <tr><td><kbd>F3</kbd> <kbd>n</kbd></td><td>Play after the current track</td></tr>
+      <tr><td><kbd>F4</kbd> <kbd>/</kbd></td><td>Search</td></tr>
+      <tr><td><kbd>F5</kbd> <kbd>a</kbd></td><td>Add to the queue</td></tr>
+      <tr><td><kbd>F6</kbd> <kbd>K</kbd> / <kbd>Shift</kbd>+<kbd>F6</kbd> <kbd>J</kbd></td><td>Move up / down in the queue</td></tr>
+      <tr><td><kbd>F8</kbd> <kbd>Del</kbd></td><td>Remove from the queue</td></tr>
+      <tr><td><kbd>F9</kbd> <kbd>s</kbd></td><td>Play or stop</td></tr>
+      <tr><td><kbd>F10</kbd></td><td>Skip</td></tr>
+      <tr><td><kbd>1</kbd> … <kbd>5</kbd></td><td>Files, Albums, Artists, YouTube, Radio</td></tr>
+    </table>
+    <p>Click a track to mark it, with Shift to mark everything in between. Click the box in front of a folder or album to
+      mark all of it. Without any marks, buttons apply to the highlighted entry.</p>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
+
+  <dialog id="station">
+    <form method="dialog">
+      <h2>New station</h2>
+      <label>Name <input name="name" required maxlength="200"></label>
+      <label>Address of the stream <input name="url" type="url" required placeholder="https://"></label>
+      <label>Genre <input name="genre" maxlength="200"></label>
+      <label class="check"><input name="use_ytdlp" type="checkbox"> It's a page such as a YouTube live stream (has to be whitelisted)</label>
+      <div class="buttons">
+        <button type="button" id="station-cancel">Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

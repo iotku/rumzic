@@ -104,6 +104,7 @@ impl Bot {
             .env("MUMZIC_PASSWORD", password)
             .env("PATH", path)
             .env("RUST_LOG", "rumzic=debug")
+            .env("MUMZIC_WEB", "")
             .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(log)
@@ -200,7 +201,7 @@ fn environment() -> tempfile::TempDir {
 for last; do :; done
 case " $* " in
 *slowsearch*) exec sleep 54321 ;;
-*" -e "*) echo "Title of $last" ;;
+*" %(duration)s %(title)s "*) echo "2 Title of $last" ;;
 *" --get-id "*|*" --print "*|*" id "*) echo dQw4w9WgXcQ ;;
 *" --get-thumbnail "*) exit 1 ;;
 *) cat '{}' ;;

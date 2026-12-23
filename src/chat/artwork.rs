@@ -18,6 +18,7 @@ use tracing::debug;
 
 const MAX_WIDTH: u32 = 400;
 const MAX_HEIGHT: u32 = 100;
+const WEB_SIZE: u32 = 300;
 const MIN_QUALITY: u8 = 30;
 const MAX_QUALITY: u8 = 80;
 
@@ -100,6 +101,13 @@ fn decode(data: &[u8]) -> Result<DynamicImage> {
         "{width}x{height} pixels are too many"
     );
     Ok(reader()?.decode()?)
+}
+
+/// A JPEG for the web interface.
+pub fn to_jpeg(image: &DynamicImage) -> Result<Vec<u8>> {
+    ensure!(image.width() > 0 && image.height() > 0, "image is empty");
+    let image = shrink(&flatten(image), WEB_SIZE, WEB_SIZE);
+    best_jpeg(&image, usize::MAX)?.context("encoding failed")
 }
 
 /// Creates an `<img>` of at most `max_length` characters, in the best quality possible.
