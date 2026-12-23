@@ -41,7 +41,7 @@ url = "2.5"
 walkdir = "3"
 
 [dev-dependencies]
-sha1 = "0.10"
+sha1 = "0.11"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 tokio = { version = "1.54", features = ["test-util"] }
 
