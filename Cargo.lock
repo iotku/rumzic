@@ -1625,6 +1625,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustix 1.1.7",
  "rustls",
  "rustls-native-certs",
  "serde_json",
