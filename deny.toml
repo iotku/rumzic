@@ -1,3 +1,7 @@
+[advisories]
+# Unmaintained dependencies of our dependencies aren't ours to replace, vulnerabilities still fail
+unmaintained = "workspace"
+
 [licenses]
 allow = [
     "MIT",
