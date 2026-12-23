@@ -387,8 +387,22 @@ class Library extends Panel {
     this.open(stack.at(-1));
   }
 
+  // Loads rows until there are at least as many as asked for
+  async load(view, atLeast = 1) {
+    const result = { rows: [], loaded: 0, more: true };
+    while (result.more && result.loaded < atLeast) {
+      const page = await view.load(result.loaded);
+      result.rows.push(...page.rows);
+      result.loaded += page.loaded;
+      result.more = page.more && page.loaded > 0;
+    }
+    if (!view.up && this.tab.stack.length > 1) result.rows.unshift({ key: 'up', kind: 'up', name: '..', className: 'container' });
+    return result;
+  }
+
   async open(view) {
     const version = ++this.version;
+    this.isOutdated = false;
     const tab = this.tab;
     this.view = view;
     if (view.rows) return this.showView(true); // already loaded
@@ -397,8 +411,7 @@ class Library extends Panel {
     $('.heading', this.root).textContent = view.heading ?? '';
     this.set([], { reset: true });
     try {
-      const { rows, loaded, more } = await view.load(0);
-      if (!view.up && tab.stack.length > 1) rows.unshift({ key: 'up', kind: 'up', name: '..', className: 'container' });
+      const { rows, loaded, more } = await this.load(view);
       // What's on YouTube is kept, as looking it up again takes a while
       if (view.heading !== undefined && tab === tabs.youtube) view.rows = rows;
       if (version !== this.version) return;
@@ -408,11 +421,50 @@ class Library extends Panel {
     } catch (error) {
       if (version !== this.version) return;
       this.more = false;
+      this.loaded = 0;
       this.pending = [];
       this.empty = error.message;
     }
-    this.isLoading = false;
     this.showView();
+    this.finishLoading();
+  }
+
+  finishLoading() {
+    this.isLoading = false;
+    this.update();
+    if (this.isOutdated) this.libraryChanged();
+  }
+
+  // Shows new tracks without disturbing whoever is looking at the list
+  async libraryChanged() {
+    if (this.isRadio || this.tab === tabs.youtube) return;
+    this.isOutdated = this.isLoading;
+    if (this.isLoading) return; // comes back when that's done
+    const { version, view } = this;
+    this.isLoading = true;
+    let result;
+    // What's shown stays if this fails, for instance because the folder is gone
+    try { result = await this.load(view, Math.max(1, this.loaded)); } catch { }
+    if (version !== this.version) return;
+    if (result) {
+      Object.assign(this, { loaded: result.loaded, more: result.more });
+      if (JSON.stringify(result.rows) !== JSON.stringify(this.rows)) this.setInPlace(result.rows);
+    }
+    this.finishLoading();
+  }
+
+  // Rows may be added above, so this keeps the first visible one where it is
+  setInPlace(rows) {
+    const { list } = this;
+    const top = list.scrollTop;
+    const offsets = new Map(this.rows.map((row, index) => [row.key, list.children[index].offsetTop]));
+    this.set(rows);
+    if (top === 0) return;
+    const index = rows.findIndex((row) => {
+      const previous = offsets.get(row.key);
+      return previous !== undefined && previous + list.children[0].offsetHeight > top + list.offsetTop;
+    });
+    if (index >= 0) list.scrollTop = top + list.children[index].offsetTop - offsets.get(rows[index].key);
   }
 
   showView(isCached = false) {
@@ -432,11 +484,12 @@ class Library extends Panel {
     this.isLoading = true;
     const result = await attempt(() => this.view.load(this.loaded));
     if (version !== this.version) return;
-    this.isLoading = false;
     this.more = result?.more ?? false;
-    if (!result) return;
-    this.loaded += result.loaded;
-    this.set(this.rows.concat(result.rows));
+    if (result) {
+      this.loaded += result.loaded;
+      this.set(this.rows.concat(result.rows));
+    }
+    this.finishLoading();
   }
 
   refresh() {
@@ -582,9 +635,11 @@ function connect() {
     showPlayer();
     const relevant = ({ queue, station, status }) => JSON.stringify([queue, station?.id, status]);
     if (!previous || relevant(previous) !== relevant(state)) queue.show(state.queue);
+    if (previous && previous.library !== state.library) library.libraryChanged();
   };
   events.onerror = () => {
     $('#subtitle').textContent = 'Connection lost, trying again…';
+    if (state) state.library = null; // the bot counts from the start after a restart
     if (events.readyState === EventSource.CLOSED) setTimeout(connect, 5000);
   };
 }

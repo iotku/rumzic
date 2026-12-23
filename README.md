@@ -171,7 +171,10 @@ rumzic scan --db media.db ~/Music
 Run it once more after upgrading from a version without the web interface, as it adds the length and number of each track.
 
 You can do this while the bot is running: a new file is written and then replaces the old one. The bot notices within 10 seconds,
-or immediately with the `reload` command.
+or immediately with the `reload` command, and the web interface shows the changes.
+
+New tracks are saved every 30 seconds during a scan, so you can already play them, and continue an interrupted scan by running it
+again. Until it's done an album may be incomplete. Later scans only read files which are new, so changed tags aren't noticed.
 
 ### In Docker
 

@@ -464,12 +464,11 @@ fn killed_scan_leaves_database_intact() {
 #[test]
 fn stale_temporary_files_are_removed() {
     let setup = Setup::scanned();
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        fs::write(
-            setup.directory.path().join(format!(".media.db.rumzic-scan{suffix}")),
-            "stale",
-        )
-        .unwrap();
+    for name in ["scan", "new"] {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let path = setup.directory.path().join(format!(".media.db.rumzic-{name}{suffix}"));
+            fs::write(path, "stale").unwrap();
+        }
     }
     setup.scan();
     setup.assert_clean();
@@ -648,6 +647,78 @@ fn changes_by_others_are_not_overwritten() {
         .query_row("SELECT title FROM music WHERE rowid = 1", [], |row| row.get(0))
         .unwrap();
     assert_eq!(title, "Edited");
+}
+
+#[test]
+fn saves_during_the_scan() {
+    let mut setup = Setup::new();
+    setup.options.save_interval = Some(Duration::ZERO);
+    for name in ["a", "b", "c"] {
+        setup.add(&format!("{name}.mp3"), Some(name));
+    }
+    let mut seen = Vec::new();
+    let summary = run(&setup.options, &mut |_| {
+        seen.push(setup.options.db.exists().then(|| setup.rows().len()));
+    })
+    .unwrap();
+    assert_eq!(seen, [None, Some(1), Some(2)]);
+    assert_eq!((summary.added, summary.total), (3, 3));
+    assert_eq!(mode(&setup.options.db), 0o644);
+    setup.assert_clean();
+
+    // Tracks are only removed at the end, and their IDs aren't used again
+    let before = setup.ids();
+    fs::remove_file(setup.file("c.mp3")).unwrap();
+    setup.add("d.mp3", Some("d"));
+    setup.add("e.mp3", Some("e"));
+    let mut seen = Vec::new();
+    run(&setup.options, &mut |_| seen.push(setup.ids())).unwrap();
+    assert_eq!(seen[0], before);
+    assert_eq!(seen[1][..3], before);
+    assert_eq!(seen[2].len(), 5);
+    let ids: Vec<_> = setup.ids().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [1, 2, 4, 5]);
+
+    let inode = setup.inode();
+    setup.scan();
+    assert_eq!(setup.inode(), inode);
+}
+
+#[test]
+fn interrupted_scan_is_continued() {
+    let mut setup = Setup::new();
+    setup.options.save_interval = Some(Duration::ZERO);
+    for name in ["a", "b", "c"] {
+        setup.add(&format!("{name}.mp3"), Some(name));
+    }
+    let interrupted = std::panic::catch_unwind(|| {
+        let mut lines = 0;
+        run(&setup.options, &mut |_| {
+            lines += 1;
+            assert!(lines < 3, "intended by the test");
+        })
+    });
+    assert!(interrupted.is_err());
+    setup.assert_clean();
+    assert_eq!(setup.rows().len(), 2);
+    let summary = setup.scan();
+    assert_eq!((summary.added, summary.total), (1, 3));
+}
+
+#[test]
+fn saves_with_duplicates_and_without_index() {
+    let mut setup = Setup::scanned();
+    setup.options.save_interval = Some(Duration::ZERO);
+    let connection = Connection::open(&setup.options.db).unwrap();
+    connection
+        .execute_batch("DROP INDEX path; INSERT INTO music SELECT artist, album, 'Duplicate', path FROM music LIMIT 1")
+        .unwrap();
+    drop(connection);
+    setup.add("d.mp3", Some("D"));
+    let summary = setup.scan();
+    assert_eq!((summary.added, summary.removed, summary.total), (1, 1, 4));
+    let connection = Connection::open(&setup.options.db).unwrap();
+    assert!(connection.execute("INSERT INTO music SELECT * FROM music", []).is_err());
 }
 
 #[test]

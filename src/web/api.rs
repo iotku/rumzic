@@ -65,7 +65,7 @@ fn seconds(duration: Option<Duration>) -> Option<f64> {
     duration.map(|duration| duration.as_secs_f64())
 }
 
-fn state_json(state: &PlayerState) -> Value {
+fn state_json(state: &PlayerState, library: u64) -> Value {
     let elapsed = match state.status {
         Status::Playing => state.elapsed + state.measured.elapsed(),
         _ => state.elapsed,
@@ -87,18 +87,25 @@ fn state_json(state: &PlayerState) -> Value {
         "shuffle": state.shuffle,
         "volume": (state.volume * 100.0).round(),
         "max_queue": MAX_QUEUE,
+        "library": library,
     })
 }
 
-/// Sends the state now and whenever it changes.
+/// Sends the state now and whenever it or the library changes.
 pub async fn events(State(app): App) -> Sse<impl Stream<Item = std::result::Result<Event, Infallible>>> {
     let mut state = app.player.state();
     state.mark_changed();
-    let events = unfold(state, async |mut state| {
-        state.changed().await.ok()?;
+    let library = app.library.version();
+    let events = unfold((state, library), async |(mut state, mut library)| {
+        tokio::select! {
+            result = state.changed() => result.ok()?,
+            result = library.changed() => result.ok()?,
+        }
         tokio::time::sleep(COALESCE).await;
         let current = state.borrow_and_update().clone();
-        Some((Ok(Event::default().data(state_json(&current).to_string())), state))
+        let version = *library.borrow_and_update();
+        let event = Event::default().data(state_json(&current, version).to_string());
+        Some((Ok(event), (state, library)))
     });
     Sse::new(events).keep_alive(KeepAlive::default())
 }

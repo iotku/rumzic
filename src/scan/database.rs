@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, Transaction, params};
+use rusqlite::{Connection, OpenFlags, params};
 
 use super::tags::{Details, Tags};
 use super::with_suffix;
@@ -27,6 +27,8 @@ pub struct Location {
     directory: PathBuf,
     path: PathBuf,
     temporary: PathBuf,
+    /// Copy of the temporary database which replaces the original
+    snapshot: PathBuf,
     lock: PathBuf,
 }
 
@@ -47,7 +49,8 @@ impl Location {
         let mut hidden = std::ffi::OsString::from(".");
         hidden.push(name);
         Ok(Self {
-            temporary: with_suffix(&directory.join(hidden), ".rumzic-scan"),
+            temporary: with_suffix(&directory.join(&hidden), ".rumzic-scan"),
+            snapshot: with_suffix(&directory.join(&hidden), ".rumzic-new"),
             lock: with_suffix(&path, ".lock"),
             directory,
             path,
@@ -131,7 +134,7 @@ impl Version {
 pub struct Working {
     connection: Option<Connection>,
     path: PathBuf,
-    /// None if there was no database
+    /// What it was copied from or last published as, None if there is no database yet
     original: Option<Version>,
     had_index: bool,
 }
@@ -141,6 +144,7 @@ impl Working {
         let path = location.temporary.clone();
         // Left by a scan which was killed. Nobody else uses it, as we have the lock.
         remove_with_siblings(&path)?;
+        remove_with_siblings(&location.snapshot)?;
 
         let original = match fs::metadata(&location.path) {
             Ok(metadata) if metadata.is_file() => Some(Version::new(&metadata)),
@@ -151,12 +155,7 @@ impl Working {
             }
         };
 
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("cannot create a file in {}", location.directory.display()))?;
+        create(&path)?;
         // From here on, dropping it removes the file
         let mut working = Self {
             connection: None,
@@ -208,13 +207,59 @@ impl Working {
         paths.collect::<Result<_, _>>().context("cannot read the details")
     }
 
-    pub fn begin(&mut self) -> anyhow::Result<Changes<'_>> {
-        Ok(Changes(
-            self.connection
-                .as_mut()
-                .context("the database is closed")?
-                .transaction()?,
-        ))
+    /// Must come before the first change
+    pub fn begin(&self) -> anyhow::Result<()> {
+        Ok(self.connection()?.execute_batch("BEGIN")?)
+    }
+
+    pub fn add(&self, tags: &Tags, path: &str) -> anyhow::Result<()> {
+        self.connection()?
+            .prepare_cached("INSERT INTO music (artist, album, title, path) VALUES (?, ?, ?, ?)")?
+            .execute([&tags.artist, &tags.album, &tags.title, path])
+            .with_context(|| format!("cannot add {path} to the database"))?;
+        self.set_details(&tags.details, path)
+    }
+
+    pub fn set_details(&self, details: &Details, path: &str) -> anyhow::Result<()> {
+        let duration = details.duration.map(|duration| duration.as_millis() as i64);
+        self.connection()?
+            .prepare_cached(
+                "INSERT OR REPLACE INTO details (path, album_artist, disc, track, duration) VALUES (?, ?, ?, ?, ?)",
+            )?
+            .execute(params![
+                path,
+                details.album_artist,
+                details.disc,
+                details.track,
+                duration
+            ])
+            .with_context(|| format!("cannot add details of {path} to the database"))?;
+        Ok(())
+    }
+
+    pub fn remove(&self, id: i64) -> anyhow::Result<()> {
+        self.connection()?
+            .prepare_cached("DELETE FROM music WHERE rowid = ?")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    /// Publishes what was changed so far, after which there may be more changes
+    pub fn save(&mut self, location: &Location) -> anyhow::Result<()> {
+        self.connection()?.execute_batch("COMMIT")?;
+        self.publish(location)?;
+        self.begin()
+    }
+
+    /// Ends the changes and returns the number of tracks
+    pub fn finish(&self) -> anyhow::Result<usize> {
+        let connection = self.connection()?;
+        // Adds the index if it was missing, which is possible now that duplicates are removed
+        connection.execute_batch(schema::CREATE)?;
+        connection.execute("DELETE FROM details WHERE path NOT IN (SELECT path FROM music)", [])?;
+        let total: i64 = connection.query_row("SELECT COUNT(*) FROM music", [], |row| row.get(0))?;
+        connection.execute_batch("COMMIT")?;
+        Ok(total.try_into()?)
     }
 
     /// Whether the database is worth publishing even if no track was added or removed
@@ -222,13 +267,27 @@ impl Working {
         self.original.is_none() || !self.had_index
     }
 
-    /// Puts it in place of the original
-    pub fn publish(mut self, location: &Location) -> anyhow::Result<()> {
-        if let Some(connection) = self.connection.take() {
-            connection.close().map_err(|(_, error)| error)?;
+    /// Puts a copy in place of the original
+    pub fn publish(&mut self, location: &Location) -> anyhow::Result<()> {
+        let result = self.replace(location);
+        if result.is_err() {
+            // Otherwise the next scan does it
+            let _ = remove_with_siblings(&location.snapshot);
         }
-        self.verify()
-            .context("the new database is damaged, so the old one was kept")?;
+        result
+    }
+
+    fn replace(&mut self, location: &Location) -> anyhow::Result<()> {
+        let path = &location.snapshot;
+        let file = create(path)?;
+        let mut snapshot = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        snapshot.execute_batch("PRAGMA synchronous = OFF")?;
+        match Backup::new(self.connection()?, &mut snapshot)?.step(-1)? {
+            StepResult::Done => {}
+            _ => bail!("cannot copy the new database"),
+        }
+        snapshot.close().map_err(|(_, error)| error)?;
+        verify(path).context("the new database is damaged, so the old one was kept")?;
 
         let original = match fs::metadata(&location.path) {
             Ok(metadata) => Some(metadata),
@@ -238,14 +297,14 @@ impl Working {
         let permissions = match &original {
             Some(original) => {
                 // Only root may give files away, but then it's needed: the bot may be the only one allowed to read it
-                let _ = chown(&self.path, Some(original.uid()), Some(original.gid()));
+                let _ = chown(path, Some(original.uid()), Some(original.gid()));
                 original.permissions()
             }
             None => Permissions::from_mode(0o644),
         };
-        let file = File::open(&self.path)?;
         file.set_permissions(permissions)?;
         file.sync_all().context("cannot write the new database to disk")?;
+        let published = Version::new(&file.metadata()?);
 
         if original.is_none() {
             // SQLite would apply the journal of a deleted database to the new one
@@ -256,23 +315,12 @@ impl Working {
             "another program has changed {}, so it was left as it is. Please scan again",
             location.path.display()
         );
-        fs::rename(&self.path, &location.path)
-            .with_context(|| format!("cannot replace {}", location.path.display()))?;
+        fs::rename(path, &location.path).with_context(|| format!("cannot replace {}", location.path.display()))?;
+        self.original = Some(published);
         // The new database is in use by now. Some network file systems can't sync directories.
         if let Err(error) = File::open(&location.directory).and_then(|directory| directory.sync_all()) {
             tracing::warn!("cannot sync {}: {error}", location.directory.display());
         }
-        Ok(())
-    }
-
-    fn verify(&self) -> anyhow::Result<()> {
-        let connection = open(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let result: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-        ensure!(result == "ok", "{result}");
-        let mode = journal_mode(&connection)?;
-        ensure!(mode == "delete", "unexpected journal mode {mode}");
-        connection.close().map_err(|(_, error)| error)?;
-        ensure!(!has_siblings(&self.path), "it has a journal");
         Ok(())
     }
 
@@ -289,51 +337,25 @@ impl Drop for Working {
     }
 }
 
-pub struct Changes<'a>(Transaction<'a>);
+/// Fails if it exists already. Only its owner may read it until it's published.
+fn create(path: &Path) -> anyhow::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot create the file {}", path.display()))
+}
 
-impl Changes<'_> {
-    pub fn add(&self, tags: &Tags, path: &str) -> anyhow::Result<()> {
-        self.0
-            .prepare_cached("INSERT INTO music (artist, album, title, path) VALUES (?, ?, ?, ?)")?
-            .execute([&tags.artist, &tags.album, &tags.title, path])
-            .with_context(|| format!("cannot add {path} to the database"))?;
-        self.set_details(&tags.details, path)
-    }
-
-    pub fn set_details(&self, details: &Details, path: &str) -> anyhow::Result<()> {
-        let duration = details.duration.map(|duration| duration.as_millis() as i64);
-        self.0
-            .prepare_cached(
-                "INSERT OR REPLACE INTO details (path, album_artist, disc, track, duration) VALUES (?, ?, ?, ?, ?)",
-            )?
-            .execute(params![
-                path,
-                details.album_artist,
-                details.disc,
-                details.track,
-                duration
-            ])
-            .with_context(|| format!("cannot add details of {path} to the database"))?;
-        Ok(())
-    }
-
-    pub fn remove(&self, id: i64) -> anyhow::Result<()> {
-        self.0
-            .prepare_cached("DELETE FROM music WHERE rowid = ?")?
-            .execute([id])?;
-        Ok(())
-    }
-
-    /// Returns the number of tracks
-    pub fn commit(self) -> anyhow::Result<usize> {
-        // Adds the index if it was missing, which is possible now that duplicates are removed
-        self.0.execute_batch(schema::CREATE)?;
-        self.0
-            .execute("DELETE FROM details WHERE path NOT IN (SELECT path FROM music)", [])?;
-        let total: i64 = self.0.query_row("SELECT COUNT(*) FROM music", [], |row| row.get(0))?;
-        self.0.commit()?;
-        Ok(total.try_into()?)
-    }
+fn verify(path: &Path) -> anyhow::Result<()> {
+    let connection = open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let result: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    ensure!(result == "ok", "{result}");
+    let mode = journal_mode(&connection)?;
+    ensure!(mode == "delete", "unexpected journal mode {mode}");
+    connection.close().map_err(|(_, error)| error)?;
+    ensure!(!has_siblings(path), "it has a journal");
+    Ok(())
 }
 
 /// Copies a database page by page, which keeps ROWIDs, while others may read it

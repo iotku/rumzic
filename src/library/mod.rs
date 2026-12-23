@@ -13,6 +13,7 @@ use std::time::Duration;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tracing::{error, info, warn};
 
@@ -35,6 +36,8 @@ struct Shared {
     tracks: Mutex<Option<Arc<Tracks>>>,
     /// Locked during a load, so there's only one at a time
     state: Mutex<LoadState>,
+    /// Counts how often a database was loaded
+    version: watch::Sender<u64>,
 }
 
 /// One version of the database
@@ -116,6 +119,7 @@ impl Library {
             path,
             tracks: Mutex::default(),
             state: Mutex::default(),
+            version: watch::Sender::default(),
         };
         let _ = shared.load(&mut lock(&shared.state)); // already logged
         Library {
@@ -126,6 +130,11 @@ impl Library {
     /// Loads the database again, keeping the previous copy if that fails. Returns the number of tracks. Blocks.
     pub fn reload(&self) -> Result<usize, UserError> {
         self.shared.load(&mut lock(&self.shared.state)).map_err(UserError)
+    }
+
+    /// A number which changes whenever the tracks may have.
+    pub fn version(&self) -> watch::Receiver<u64> {
+        self.shared.version.subscribe()
     }
 
     /// Number of tracks, 0 without a database.
@@ -187,6 +196,7 @@ impl Shared {
                 let count = tracks.count;
                 let previous = lock(&self.tracks).replace(Arc::new(tracks));
                 drop(previous); // may take a while, so not while holding the lock
+                self.version.send_modify(|version| *version += 1);
                 *state = LoadState {
                     loaded: Some(current),
                     ..LoadState::default()

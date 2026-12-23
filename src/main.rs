@@ -186,6 +186,7 @@ fn scan(args: ScanArgs) -> anyhow::Result<()> {
         db: path_or(args.db, "media.db"),
         trim: args.trim,
         prefix: args.prefix,
+        save_interval: Some(scan::SAVE_INTERVAL),
     };
     let summary = scan::run(&options, &mut |line| println!("{line}"))?;
     println!(

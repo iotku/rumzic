@@ -249,7 +249,13 @@ async fn state_is_pushed() {
         (&json!("S"), &json!("Song"))
     );
     page.ok("/api/volume", json!({"volume": 70})).await;
-    assert_eq!(next().await["volume"], 70.0);
+    let state = next().await;
+    assert_eq!(state["volume"], 70.0);
+
+    page.dependencies.library.reload().unwrap();
+    let reloaded = next().await;
+    assert_ne!(reloaded["library"], state["library"]);
+    assert_eq!(reloaded["volume"], 70.0);
 }
 
 #[tokio::test]

@@ -6,10 +6,14 @@ mod tags;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::bail;
 
 use database::{Location, Lock, Working};
+
+/// Often enough to watch the library grow. The bot loads the whole database each time.
+pub const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -21,6 +25,8 @@ pub struct Options {
     pub trim: String,
     /// Added to the beginning of paths (after trimming) before storing them
     pub prefix: String,
+    /// How often to publish what was found so far, None to only do so at the end
+    pub save_interval: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +42,9 @@ pub struct Summary {
 
 /// Updates the database, replacing it atomically so a running bot is never affected. `progress` receives a line for
 /// each file which was added, removed or could not be read.
+///
+/// With `save_interval` that happens several times. Tracks are only removed at the end, so until then the database has
+/// everything it had before, and an interrupted scan can be continued by another one.
 ///
 /// Tracks which are already in the database keep their ID and aren't read again, so changed tags aren't noticed. Only
 /// details which older versions didn't store are added.
@@ -89,13 +98,15 @@ pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<
         .filter(|file| !known.contains(file.stored.as_bytes()))
         .collect();
 
-    let changes = working.begin()?;
+    let mut saves = Saves::new(options.save_interval);
+    working.begin()?;
     // Additions come first, as SQLite would otherwise give the ID of a removed track to a new one
     tags::read_all(&new, |file, tags| {
         match tags {
             Ok(tags) => {
-                changes.add(&tags, &file.stored)?;
+                working.add(&tags, &file.stored)?;
                 report.added(&file.stored);
+                saves.changed(&mut working, &location)?;
             }
             Err(error) => report.error(&format!("{error:#} {}", file.path.display())),
         }
@@ -104,26 +115,55 @@ pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<
     tags::read_all(&incomplete, |file, tags| {
         // It may still be playable, and there's another chance next time
         if let Ok(tags) = tags {
-            changes.set_details(&tags.details, &file.stored)?;
+            working.set_details(&tags.details, &file.stored)?;
             report.completed(&file.stored);
+            saves.changed(&mut working, &location)?;
         }
         Ok(())
     })?;
     for row in gone {
-        changes.remove(row.id)?;
+        working.remove(row.id)?;
         report.removed(&String::from_utf8_lossy(&row.path));
     }
-    let total = changes.commit()?;
+    let total = working.finish()?;
 
     let mut summary = report.summary;
     summary.total = total;
     if total == 0 && !rows.is_empty() {
         bail!("none of the files could be read, so all tracks would have been removed. The database was not changed");
     }
-    if summary.added > 0 || summary.completed > 0 || summary.removed > 0 || working.schema_changed() {
+    if saves.is_due_at_end || summary.removed > 0 || working.schema_changed() {
         working.publish(&location)?;
     }
     Ok(summary)
+}
+
+/// Decides when to publish what was found so far
+struct Saves {
+    interval: Option<Duration>,
+    last: Instant,
+    /// Whether something was changed since then
+    is_due_at_end: bool,
+}
+
+impl Saves {
+    fn new(interval: Option<Duration>) -> Self {
+        Self {
+            interval,
+            last: Instant::now(),
+            is_due_at_end: false,
+        }
+    }
+
+    fn changed(&mut self, working: &mut Working, location: &Location) -> anyhow::Result<()> {
+        self.is_due_at_end = true;
+        if self.interval.is_some_and(|interval| self.last.elapsed() >= interval) {
+            working.save(location)?;
+            self.is_due_at_end = false;
+            self.last = Instant::now();
+        }
+        Ok(())
+    }
 }
 
 /// Counts what happened and describes it like genMusicSQLiteDB does
