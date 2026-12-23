@@ -1,0 +1,51 @@
+[package]
+name = "rumzic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A music bot for Mumble servers which plays YouTube, SoundCloud and local files"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4.6", features = ["derive", "env"] }
+dotenvy = "0.15"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+html-escape = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lofty = "0.26"
+mumble-protocol-2x = { version = "0.6", default-features = false, features = ["tokio-codec"] }
+opus = "0.4"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"] }
+rustls-native-certs = "0.8"
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging", "aws_lc_rs"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+walkdir = "2"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+tempfile = "3"
+tokio = { version = "1.54", features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

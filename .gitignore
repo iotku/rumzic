@@ -1,0 +1,9 @@
+/target
+/.worktrees
+.DS_Store
+.env
+/config.db
+/media.db*
+/library
+/playlists
+/whitelist.txt
