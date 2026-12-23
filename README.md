@@ -1,5 +1,5 @@
 # rumzic
-Music bot for Mumble servers, can play YouTube/SoundCloud or local files. A rewrite of
+Music bot for Mumble servers, can play YouTube/SoundCloud, local files and internet radio. A rewrite of
 [mumzic](https://github.com/iotku/mumzic) in Rust, see [below](#migrating-from-mumzic) if you're using that.
 
 ### Usage / Commands
@@ -81,6 +81,8 @@ Options are read from flags, the environment, or a `.env` file in the current di
 | `--data-dir`    | `MUMZIC_DATA_DIR`    | `.`                 | Where `config.db` and `playlists/` are kept (Docker: `/config`) |
 | `--media-db`    | `MUMZIC_MEDIA_DB`    | from `config.db`, normally `./media.db` | [Local music](#local-music), also used by `rumzic scan` (Docker: `/library/media.db`) |
 | `--whitelist`   | `MUMZIC_WHITELIST`   | `whitelist.txt`     | [Allowed URLs](#allowed-urls) |
+| `--web`         | `MUMZIC_WEB`         | `127.0.0.1:8080`    | Address of the [web interface](#web-interface), empty to disable it (Docker: `0.0.0.0:8080`) |
+| `--web-password` | `MUMZIC_WEB_PASSWORD` |                   | Its password, prefer the variable |
 |                 | `RUST_LOG`           | `info`              | Log level, e.g. `debug` |
 
 The bot reconnects by itself when it loses the connection, and continues with the interrupted track. It exits with status 0 when
@@ -105,6 +107,31 @@ as yt-dlp decides by itself what a URL refers to.
 Docker uses the example if there is no `whitelist.txt` while building the image. Use the `reload` command after changing the file
 when running outside of Docker, or rebuild the image otherwise.
 
+## Web interface
+
+Open <http://localhost:8080> on the computer running the bot. The left (or upper) panel has your music by folder, album or artist,
+YouTube search results and playlists, and internet radio stations. The right (or lower) one is the queue. Everything can be done by
+mouse, touch or keyboard, press `F1` for the keys.
+
+Albums are kept apart by folder, so several versions of the same album don't get mixed up. Stations are saved in `radios.json` next to
+`config.db`. While one is playing the queue is paused, skipping returns to it.
+
+By default only programs on the same computer can connect. To allow others, set an address and a password:
+
+```bash
+MUMZIC_WEB=0.0.0.0:8080
+MUMZIC_WEB_PASSWORD='password'
+```
+
+In Docker change `ports` in `docker-compose.yml` instead of `MUMZIC_WEB`. Browsers ask for a user name too, which can be anything.
+The connection isn't encrypted, so use a reverse proxy with HTTPS over the internet. A host name instead of an IP address
+only works together with a password. `MUMZIC_WEB=` disables the web interface.
+
+> [!WARNING]
+> Without a password, everybody who can reach the address controls the bot.
+
+Stations are opened by the bot, so whoever can use the web interface can make it connect to any address it can reach.
+
 ## Local music
 
 `rumzic scan` creates or updates `media.db`, the list of local files the bot can play. Without it only URLs will work.
@@ -112,6 +139,8 @@ when running outside of Docker, or rebuild the image otherwise.
 ```bash
 rumzic scan --db media.db ~/Music
 ```
+
+Run it once more after upgrading from a version without the web interface, as it adds the length and number of each track.
 
 You can do this while the bot is running: a new file is written and then replaces the old one. The bot notices within 10 seconds,
 or immediately with the `reload` command.
@@ -140,7 +169,7 @@ rumzic scan --db library/media.db --trim "$HOME/Music" --prefix /music "$HOME/Mu
 - Flags now start with two dashes, e.g. `--server` instead of `-server`. The variables in `.env` still work.
 - The default username is `rumzic` instead of `gumble-bot`.
 - Server certificates are verified. mumzic's `docker-compose.yml` used `-insecure`, see [Server certificates](#server-certificates).
-- `config.db`, `playlists/`, `whitelist.txt` and `media.db` are compatible, just copy them. Tracks whose paths aren't valid UTF-8 are ignored.
+- `config.db`, `playlists/`, `radios.json`, `whitelist.txt` and `media.db` are compatible, just copy them. Tracks whose paths aren't valid UTF-8 are ignored.
 - `rumzic scan` replaces genMusicSQLiteDB. Its files still work, but it changes them in place, so avoid running it while the bot is
   using them.
 - Docker: mount the directory containing `media.db` instead of the file, and music at the same path as before (`/app/Music`) unless

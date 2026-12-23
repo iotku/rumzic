@@ -104,7 +104,10 @@ impl Bot {
             .env("MUMZIC_PASSWORD", password)
             .env("PATH", path)
             .env("RUST_LOG", "rumzic=debug")
-            .env("MUMZIC_WEB", "")
+            .env(
+                "MUMZIC_WEB",
+                std::fs::read_to_string(dir.join("web")).unwrap_or_default(),
+            )
             .current_dir(dir)
             .stdout(Stdio::null())
             .stderr(log)
@@ -199,6 +202,7 @@ fn environment() -> tempfile::TempDir {
         format!(
             r#"#!/bin/sh
 for last; do :; done
+echo "$*" >> calls
 case " $* " in
 *slowsearch*) exec sleep 54321 ;;
 *" %(duration)s %(title)s "*) echo "2 Title of $last" ;;
@@ -475,7 +479,7 @@ async fn reconnects() {
 
 fn saved_tracks(dir: &Path, address: &str) -> usize {
     let content = std::fs::read_to_string(dir.join("playlists").join(address)).unwrap();
-    serde_json::from_str::<Vec<(String, String)>>(&content).unwrap().len()
+    serde_json::from_str::<Vec<serde_json::Value>>(&content).unwrap().len()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -585,4 +589,80 @@ async fn no_flood_of_old_audio_after_a_stall() {
     let gap = voice.windows(2).map(|w| w[1].at - w[0].at).max().unwrap();
     println!("burst: {burst}, gap: {gap:?}");
     assert!(gap < Duration::from_secs(1), "gap of {gap:?}");
+}
+
+/// The next track is only downloaded once this one was playing for a while, and then isn't downloaded again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn web_interface_and_preloading() {
+    let server = Server::start(64789).await;
+    let dir = environment();
+    std::fs::write(dir.path().join("web"), "127.0.0.1:64780").unwrap();
+    let bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, session) = meet(&server).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = async |path: &str, body: serde_json::Value| {
+        let request = client.post(format!("http://127.0.0.1:64780/api/{path}"));
+        let request = request
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+        let response = request.send().await.unwrap();
+        assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    };
+    let downloads = || {
+        let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+        calls.lines().filter(|line| line.contains("-f best")).count()
+    };
+
+    let url = "https://www.youtube.com/watch?v=abcdefghijk";
+    let items = serde_json::json!([{"track": 2}, {"link": {"url": url, "title": "Linked", "seconds": 2}}]);
+    post("queue/add", serde_json::json!({"position": "end", "items": items})).await;
+    let started = Instant::now();
+    user.wait("audio", |state| state.voice.len() > 20).await;
+    while downloads() == 0 {
+        assert!(started.elapsed() < Duration::from_secs(45), "nothing was preloaded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(started.elapsed() > Duration::from_secs(29), "{:?}", started.elapsed());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    user.clear();
+    post("skip", serde_json::json!({})).await;
+    expect_text(&user, "Linked").await;
+    user.wait("end of queue", |state| {
+        state.users[&session].comment.contains("Not Playing.") && state.voice.iter().any(|voice| voice.last)
+    })
+    .await;
+    assert_eq!(downloads(), 1, "downloaded again");
+
+    // A station with what's playing in between, as fast as it's read
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let station = format!("http://{}/live", listener.local_addr().unwrap());
+    let audio = std::fs::read(dir.path().join("music/b.flac")).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut connection, _) = listener.accept().await.unwrap();
+        connection
+            .write_all(b"HTTP/1.1 200 OK\r\nicy-metaint: 8000\r\n\r\n")
+            .await
+            .unwrap();
+        for chunk in audio.as_chunks::<8000>().0 {
+            let title = format!("{:\0<32}", "StreamTitle='On <air>';");
+            let mut data = chunk.to_vec();
+            data.push(2);
+            data.extend_from_slice(title.as_bytes());
+            if connection.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+    });
+    user.clear();
+    let new = serde_json::json!({"name": "Local", "url": station});
+    post("stations", new).await;
+    post("stations/play", serde_json::json!({"id": "local"})).await;
+    expect_text(&user, "On &lt;air&gt;").await;
+    user.wait("audio", |state| state.voice.len() > 20).await;
+    post("stop", serde_json::json!({})).await;
+    expect_silence(&user, session).await;
+    bot.wait_without_children().await;
+    assert!(!bot.log().contains("panicked"), "{}", bot.log());
 }

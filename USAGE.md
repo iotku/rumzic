@@ -39,5 +39,10 @@ Note: PMing the bot doesn't need the prefix for commands, so **!summon** would j
 | untarget           | Don't send audio to you directly | Removes you from the list of targets                                    |
 | retarget           | Send the list of targets again   | Only needed if targets stopped receiving audio                          |
 
+## Web interface
+
+Playlists, albums and internet radio are only available in the [web interface](README.md#web-interface). Commands work as usual while
+a station is playing: `skip`, `play` or `stop` leave it.
+
 ## Playing local files
 `rumzic scan [path/to/music/directory]` creates the list of files, see [Local music](README.md#local-music).

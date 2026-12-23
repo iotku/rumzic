@@ -194,7 +194,13 @@ fn damaged_playlist_is_kept() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("playlists/example.com");
     fs::create_dir(dir.path().join(PLAYLISTS)).unwrap();
-    for content in ["", "[[\"/a.mp3\",", "[[\"/a.mp3\"]]", "[[\"a\",\"b\",\"c\"]]", "{}"] {
+    for content in [
+        "",
+        "[[\"/a.mp3\",",
+        "[[\"/a.mp3\"]]",
+        "[[\"a\",\"b\",\"1\",\"c\"]]",
+        "{}",
+    ] {
         fs::write(&path, content).unwrap();
         assert!(load_playlist(dir.path(), "example.com").is_err(), "{content:?}");
         save_playlist(dir.path(), "example.com", &[]).unwrap();
@@ -227,5 +233,5 @@ fn playlists_keep_the_length_of_tracks() {
     save_playlist(dir.path(), "host", &tracks).unwrap();
     assert_eq!(load_playlist(dir.path(), "host").unwrap(), tracks);
     let content = fs::read_to_string(dir.path().join("playlists/host")).unwrap();
-    assert_eq!(content, r#"[["/a","A"],["/b","B",1.5]]"#);
+    assert_eq!(content, r#"[["/a","A"],["/b","B","1.5"]]"#);
 }

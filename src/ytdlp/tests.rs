@@ -281,6 +281,7 @@ async fn lists_playlists() {
         r#"{"id":"dQw4w9WgXcQ","ie_key":"Youtube","url":"x","title":"A","duration":10,"channel":"C","playlist_title":"P"}"#,
         r#"{"id":"dQw4w9WgXcQ","ie_key":"Youtube","title":"[Private video]"}"#,
         "not json",
+        r#"{"id":"UC1","ie_key":"YoutubeTab","url":"https://www.youtube.com/channel/UC1","title":"Channel"}"#,
         r#"{"id":"1","webpage_url":"https://soundcloud.com/a/b","url":"https://cdn.example/x","uploader":"U"}"#,
         r#"{"id":"2","url":"https://elsewhere.example/","title":"Not allowed"}"#,
     ];

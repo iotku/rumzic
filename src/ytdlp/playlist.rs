@@ -107,7 +107,9 @@ impl YtDlp {
 
     fn entry(&self, raw: Raw) -> Option<Entry> {
         let title = clean_title(raw.title.as_deref().unwrap_or_default());
-        if matches!(title.as_str(), "[Deleted video]" | "[Private video]") {
+        // Searches also find channels and playlists, which aren't a single track
+        let is_list = raw.ie_key.as_deref() == Some("YoutubeTab");
+        if is_list || matches!(title.as_str(), "[Deleted video]" | "[Private video]") {
             return None;
         }
         // For single videos `url` is the address of the audio, which expires

@@ -298,20 +298,20 @@ fn try_load_playlist(dir: &Path, hostname: &str) -> anyhow::Result<Vec<Track>> {
     Ok(entries.into_iter().map(Track::from).collect())
 }
 
-/// mumzic only knows the first form
+/// mumzic only writes the first form, but reads both as long as everything is a string
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 enum Entry {
     Plain(String, String),
     /// With the length in seconds
-    Timed(String, String, f64),
+    Timed(String, String, String),
 }
 
 impl From<&Track> for Entry {
     fn from(track: &Track) -> Entry {
         let (path, human) = (track.path.clone(), track.human.clone());
         match track.duration {
-            Some(duration) => Entry::Timed(path, human, duration.as_secs_f64()),
+            Some(duration) => Entry::Timed(path, human, duration.as_secs_f64().to_string()),
             None => Entry::Plain(path, human),
         }
     }
@@ -322,7 +322,10 @@ impl From<Entry> for Track {
         match entry {
             Entry::Plain(path, human) => Track::new(path, human),
             Entry::Timed(path, human, seconds) => Track {
-                duration: Duration::try_from_secs_f64(seconds).ok(),
+                duration: seconds
+                    .parse()
+                    .ok()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()),
                 ..Track::new(path, human)
             },
         }

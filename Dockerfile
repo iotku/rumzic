@@ -73,9 +73,12 @@ COPY --from=builder /app/target/release/rumzic /usr/local/bin/
 COPY --from=builder /app/whitelist.txt ./
 COPY --from=licenses /licenses ./licenses
 
+# Only reachable from outside of the container if the port is published
 ENV MUMZIC_DATA_DIR=/config \
-    MUMZIC_MEDIA_DB=/library/media.db
+    MUMZIC_MEDIA_DB=/library/media.db \
+    MUMZIC_WEB=0.0.0.0:8080
 VOLUME /config
+EXPOSE 8080
 
 USER rumzic
 

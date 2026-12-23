@@ -115,7 +115,7 @@ class Panel {
     result.append(element('span', 'mark'), element('span', 'name', row.name));
     if (row.detail) result.append(element('span', 'detail', row.detail));
     result.append(element('span', 'length', row.length ?? (row.seconds == null ? '' : time(row.seconds))));
-    result.title = row.detail ? `${row.name}\n${row.detail}` : row.name;
+    result.title = [row.name, row.detail, row.item?.album?.folder].filter(Boolean).join('\n');
     return result;
   }
 
@@ -219,8 +219,8 @@ const albumRow = (album) => ({
   className: 'container',
   name: album.album ? album.name : `${album.name || '/'}/`,
   detail: album.artist,
+  artist: album.artist,
   seconds: album.seconds,
-  tracks: album.tracks,
 });
 
 // Views load rows beginning at an offset, and return whether there are more
@@ -258,11 +258,19 @@ const views = {
     heading: artist ?? (q ? `Albums: ${q}` : 'Albums'),
     async load(offset) {
       const { albums, more } = await get('api/albums', { q, artist, offset });
-      return { rows: albums.map(albumRow), loaded: albums.length, more };
+      // Tells versions of the same album apart
+      const title = (album) => `${album.name}\n${album.artist}`.toLowerCase();
+      const titles = albums.map(title);
+      const isAmbiguous = (album) => titles.indexOf(title(album)) !== titles.lastIndexOf(title(album));
+      const rows = albums.map((album) => {
+        const row = albumRow(album);
+        return isAmbiguous(album) ? { ...row, detail: `${album.artist} · ${album.folder.split('/').pop()}/` } : row;
+      });
+      return { rows, loaded: albums.length, more };
     },
   }),
   album: (row) => ({
-    heading: row.detail ? `${row.detail} - ${row.name}` : row.name,
+    heading: row.artist ? `${row.artist} - ${row.name}` : row.name,
     async load() {
       const { tracks } = await get('api/album', row.item.album);
       return { rows: tracks.map((track) => trackRow(track, true)), loaded: tracks.length, more: false };
@@ -297,7 +305,7 @@ const views = {
         name: entry.title,
         detail: entry.channel,
         seconds: entry.seconds,
-        length: entry.seconds == null ? 'live?' : undefined,
+        length: entry.seconds == null ? '?' : undefined,
       }));
       return { rows, loaded: rows.length, more: false };
     },

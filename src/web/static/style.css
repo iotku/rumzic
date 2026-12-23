@@ -60,6 +60,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / mi
 .row > .name { flex: 3; overflow: hidden; text-overflow: ellipsis; }
 .row > .detail { flex: 2; overflow: hidden; text-overflow: ellipsis; opacity: .8; }
 .row > .length { flex: none; min-width: 3.6em; text-align: right; }
+.row > .length:empty { display: none; }
 .row.container { color: #fff; font-weight: bold; }
 .row.current { color: #7dff7d; }
 .row.marked, .row.marked > .mark { color: var(--yellow); }
@@ -75,7 +76,7 @@ main { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / mi
 #keys button span { flex: 1; overflow: hidden; background: var(--cursor); color: #000; text-align: left; padding: 0 .2em; }
 #keys button:hover span { background: var(--cyan); }
 #message {
-  position: fixed; bottom: 3em; left: 50%; transform: translateX(-50%); max-width: 90vw; padding: .5em 1em;
+  position: fixed; bottom: 7em; left: 50%; z-index: 1; transform: translateX(-50%); max-width: 90vw; padding: .5em 1em;
   background: var(--gray); color: #000; box-shadow: .5em .5em 0 #0008;
 }
 #message.error { background: #a80000; color: #fff; }

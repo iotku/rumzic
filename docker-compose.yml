@@ -8,8 +8,11 @@ services:
       - .env # copy from .env-example with server info
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    ports:
+      # Web interface, only for this computer. Set MUMZIC_WEB_PASSWORD in .env before removing 127.0.0.1
+      - "127.0.0.1:8080:8080"
     volumes:
-      - config:/config # config.db and playlists
+      - config:/config # config.db, playlists and radio stations
     #  Local files: `mkdir library` BEFORE uncommenting these, otherwise Docker creates it owned by root
     #  - ./library:/library # contains media.db. Mount the directory, not the file, or the bot won't notice updates
     #  - "${HOME}/Music:/music:ro"
