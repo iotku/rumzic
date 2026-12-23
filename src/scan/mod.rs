@@ -1,6 +1,15 @@
 //! `rumzic scan`: creates and updates `media.db` from a directory of music.
 
-use std::path::PathBuf;
+mod database;
+mod files;
+mod tags;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::bail;
+
+use database::{Location, Lock, Working};
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -25,6 +34,118 @@ pub struct Summary {
 
 /// Updates the database, replacing it atomically so a running bot is never affected. `progress` receives a line for
 /// each file which was added, removed or could not be read.
-pub fn run(_options: &Options, _progress: &mut dyn FnMut(&str)) -> anyhow::Result<Summary> {
-    todo!()
+///
+/// Tracks which are already in the database keep their ID and aren't read again, so changed tags aren't noticed.
+///
+/// A database describes a single root: tracks from any other root, or stored with another `trim` or `prefix`, count as
+/// removed. So do those below a subdirectory which is an empty mount point; only a root without any music is recognized
+/// as a missing disk and refused.
+pub fn run(options: &Options, progress: &mut dyn FnMut(&str)) -> anyhow::Result<Summary> {
+    let mapping = files::Mapping::new(&options.root, &options.trim, &options.prefix)?;
+    files::check_root(&options.root)?;
+
+    let location = Location::new(&options.db)?;
+    // Declared before the temporary database, so that it's released after that is cleaned up
+    let _lock = Lock::acquire(&location)?;
+    let mut working = Working::create(&location)?;
+    let mut report = Report {
+        summary: Summary::default(),
+        progress,
+    };
+
+    let found = files::find(&options.root, &mapping, &mut |error| report.error(error))?;
+    let rows = working.rows()?;
+    if found.is_empty() && !rows.is_empty() {
+        bail!(
+            "found no music in {}, but the database has {} tracks. Is the disk mounted? Nothing was changed; delete {} \
+             if you really want to start over",
+            options.root.display(),
+            rows.len(),
+            location.path().display()
+        );
+    }
+
+    let mut known = HashSet::new();
+    let mut gone = Vec::new();
+    for row in &rows {
+        // A database without the unique index may have duplicates, of which the first is kept
+        let duplicate = !known.insert(row.path.as_slice());
+        if duplicate || !std::str::from_utf8(&row.path).is_ok_and(|path| found.keeps(path)) {
+            gone.push(row);
+        }
+    }
+    let new: Vec<_> = found
+        .files
+        .iter()
+        .filter(|file| !known.contains(file.stored.as_bytes()))
+        .collect();
+
+    let changes = working.begin()?;
+    // Additions come first, as SQLite would otherwise give the ID of a removed track to a new one
+    tags::read_all(&new, |file, tags| {
+        match tags {
+            Ok(tags) => {
+                changes.add(&tags, &file.stored)?;
+                report.added(&file.stored);
+            }
+            Err(error) => report.error(&format!("{error:#} {}", file.path.display())),
+        }
+        Ok(())
+    })?;
+    for row in gone {
+        changes.remove(row.id)?;
+        report.removed(&String::from_utf8_lossy(&row.path));
+    }
+    let total = changes.commit()?;
+
+    let mut summary = report.summary;
+    summary.total = total;
+    if total == 0 && !rows.is_empty() {
+        bail!("none of the files could be read, so all tracks would have been removed. The database was not changed");
+    }
+    if summary.added > 0 || summary.removed > 0 || working.schema_changed() {
+        working.publish(&location)?;
+    }
+    Ok(summary)
+}
+
+/// Counts what happened and describes it like genMusicSQLiteDB does
+struct Report<'a> {
+    summary: Summary,
+    progress: &'a mut dyn FnMut(&str),
+}
+
+impl Report<'_> {
+    fn added(&mut self, path: &str) {
+        self.summary.added += 1;
+        self.line("Added", path);
+    }
+
+    fn removed(&mut self, path: &str) {
+        self.summary.removed += 1;
+        self.line("Removed", path);
+    }
+
+    fn error(&mut self, message: &str) {
+        self.summary.errors += 1;
+        self.line("Error", message);
+    }
+
+    fn line(&mut self, action: &str, text: &str) {
+        let Summary {
+            added, errors, removed, ..
+        } = self.summary;
+        // File names may contain line breaks and escape sequences for terminals
+        let text = text.replace(char::is_control, "\u{fffd}");
+        (self.progress)(&format!(
+            "Added: {added} Error: {errors} Removed: {removed} | {action}: {text}"
+        ));
+    }
+}
+
+/// Appends to the file name of a path
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
 }
