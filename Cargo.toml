@@ -2,7 +2,7 @@
 name = "rumzic"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.99"
 description = "A music bot for Mumble servers which plays YouTube, SoundCloud and local files"
 license = "MIT"
 publish = false

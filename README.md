@@ -218,7 +218,7 @@ docker compose up -d
 
 ## Development
 
-With [Nix](https://nixos.org/) `nix develop` provides everything. Otherwise you'll need Rust (>=1.89), a C compiler, cmake and
+With [Nix](https://nixos.org/) `nix develop` provides everything. Otherwise you'll need Rust (>=1.99), a C compiler, cmake and
 protoc to build, as well as ffmpeg and yt-dlp to run it. libopus and SQLite are included.
 
 <details>
