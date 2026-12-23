@@ -645,3 +645,17 @@ fn changes_by_others_are_not_overwritten() {
         .unwrap();
     assert_eq!(title, "Edited");
 }
+
+#[test]
+fn unsupported_tags_are_ignored() {
+    let setup = Setup::new();
+    setup.add("a.mp3", None);
+    let audio = fs::read(setup.file("a.mp3")).unwrap();
+    // A compressed (and invalid) frame
+    let mut file = b"ID3\x04\0\0\0\0\0\x12PRIV\0\0\0\x08\0\x09\0\0\0\x04zlib".to_vec();
+    file.extend(audio);
+    fs::write(setup.file("a.mp3"), file).unwrap();
+    let summary = setup.scan();
+    assert_eq!((summary.added, summary.errors), (1, 0));
+    assert_eq!(setup.rows()[0].3, "a");
+}

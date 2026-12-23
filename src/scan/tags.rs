@@ -73,11 +73,18 @@ fn without_panic<T>(read: impl FnOnce() -> anyhow::Result<T> + UnwindSafe) -> an
 }
 
 fn read(path: &Path) -> anyhow::Result<Tags> {
-    let mut file = parse(path, false)?;
-    // Without looking for audio, anything is accepted as an MP3 file without tags
-    if file.tags().is_empty() && file.file_type() == FileType::Mpeg {
-        file = parse(path, true)?;
-    }
+    let file = match parse(path, false, true) {
+        // Without looking for audio, anything is accepted as an MP3 file without tags
+        Ok(file) if file.tags().is_empty() && file.file_type() == FileType::Mpeg => parse(path, true, true)?,
+        Ok(file) => file,
+        // Strange tags are no reason to leave out a file which can be played. Compressed ones for instance aren't
+        // supported, see Cargo.toml.
+        Err(error) => {
+            let file = parse(path, true, false).map_err(|_| error)?;
+            tracing::warn!("ignoring the tags of {}, which can't be read", path.display());
+            file
+        }
+    };
     let get = |key| {
         let tags = file.primary_tag().into_iter().chain(file.tags());
         tags.filter_map(|tag| tag.get_string(key))
@@ -96,10 +103,11 @@ fn read(path: &Path) -> anyhow::Result<Tags> {
     })
 }
 
-fn parse(path: &Path, read_properties: bool) -> anyhow::Result<TaggedFile> {
+fn parse(path: &Path, read_properties: bool, read_tags: bool) -> anyhow::Result<TaggedFile> {
     let options = ParseOptions::new()
         .read_cover_art(false)
         .read_properties(read_properties)
+        .read_tags(read_tags)
         .parsing_mode(ParsingMode::Relaxed);
     Ok(Probe::open(path)?.options(options).guess_file_type()?.read()?)
 }
