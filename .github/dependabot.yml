@@ -11,6 +11,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Its version is that of Rust, and has to match rust-version in Cargo.toml
+      - dependency-name: "dtolnay/rust-toolchain"
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
