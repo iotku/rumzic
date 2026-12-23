@@ -2,10 +2,11 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::Dependencies;
 use super::html::{escape, truncate};
 use super::table::{Page, Pagers, Table, fit_rows};
-use super::{Dependencies, is_url};
 use crate::types::{Catalog, MAX_SEARCH_RESULTS, Track, UserError};
+use crate::ytdlp::is_url;
 
 const HELP: &str = "https://github.com/iotku/rumzic/blob/main/USAGE.md";
 

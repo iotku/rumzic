@@ -10,10 +10,9 @@ mod table;
 mod tests;
 
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use futures_util::FutureExt;
-use regex::Regex;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, error};
@@ -115,12 +114,4 @@ async fn work(context: Arc<Context>, mut requests: mpsc::Receiver<Request>) {
 /// Renders the "Now Playing" message with artwork, in at most `max_length` characters. May take several seconds.
 pub async fn render_now_playing(lookup: &dyn Lookup, now_playing: &NowPlaying, max_length: usize) -> String {
     now_playing::render(lookup, now_playing, max_length).await
-}
-
-/// Whether text looks like a URL of any scheme.
-// TODO(integration): use ytdlp::is_url
-fn is_url(text: &str) -> bool {
-    static URL: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^([A-Za-z][A-Za-z0-9+.-]*:)?//").expect("valid pattern"));
-    URL.is_match(text)
 }

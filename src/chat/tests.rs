@@ -3,18 +3,20 @@
 
 use std::path::Path;
 use std::process::Command as Process;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use regex::Regex;
 use tokio::time::{Instant, sleep};
 
 use super::html::length;
 use super::*;
 use crate::types::{QueueItem, SearchResults, Skipped, Track, TrackId, UserError};
+use crate::ytdlp::is_url;
 
 const EVIL: &str = r#"<img src=x> "quoted" & 'single'"#;
 const EVIL_ESCAPED: &str = "&lt;img src=x&gt; &quot;quoted&quot; &amp; &#x27;single&#x27;";

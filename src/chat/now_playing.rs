@@ -7,9 +7,10 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use super::artwork;
 use super::html::{escape, length, truncate};
-use super::{artwork, is_url};
 use crate::types::{Lookup, NowPlaying};
+use crate::ytdlp::is_url;
 
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(45);
 
