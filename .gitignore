@@ -2,6 +2,7 @@
 /.worktrees
 .DS_Store
 .env
+/tailscale.env
 /config.db
 /media.db*
 /library

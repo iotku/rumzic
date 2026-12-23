@@ -4,6 +4,7 @@
 .worktrees
 .DS_Store
 .env*
+tailscale.env
 target/
 tests/
 doc/

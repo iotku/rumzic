@@ -68,6 +68,10 @@ struct Page {
 
 impl Page {
     async fn new(password: Option<&str>) -> Page {
+        Page::with_host(password, None).await
+    }
+
+    async fn with_host(password: Option<&str>, host: Option<&str>) -> Page {
         let dir = tempfile::tempdir().unwrap();
         let db = rusqlite::Connection::open(dir.path().join("media.db")).unwrap();
         db.execute_batch(crate::library::schema::CREATE).unwrap();
@@ -97,7 +101,7 @@ impl Page {
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        let router = router(dependencies.clone(), password.map(String::from));
+        let router = router(dependencies.clone(), password.map(String::from), host.map(String::from));
         tokio::spawn(async move { axum::serve(listener, router).await });
         Page {
             client: Client::builder().no_proxy().build().unwrap(),
@@ -308,6 +312,32 @@ async fn other_websites_are_refused() {
             .unwrap()
             .contains("default-src 'none'")
     );
+}
+
+#[tokio::test]
+async fn reverse_proxy() {
+    let page = Page::with_host(None, Some("music.example")).await;
+    for (host, expected) in [
+        ("music.example", StatusCode::OK),
+        ("Music.Example:443", StatusCode::OK),
+        ("localhost", StatusCode::OK),
+        ("other.example", StatusCode::FORBIDDEN),
+        ("music.example.org", StatusCode::FORBIDDEN),
+    ] {
+        let request = page.request(Method::GET, "/api/stations").header("Host", host);
+        assert_eq!(request.send().await.unwrap().status(), expected, "{host}");
+    }
+    for (origin, expected) in [
+        ("https://music.example", StatusCode::OK),
+        ("https://other.example", StatusCode::FORBIDDEN),
+    ] {
+        let request = page
+            .request(Method::POST, "/api/stop")
+            .header("Host", "music.example")
+            .header("Origin", origin)
+            .header("Content-Type", "application/json");
+        assert_eq!(request.body("{}").send().await.unwrap().status(), expected, "{origin}");
+    }
 }
 
 #[tokio::test]

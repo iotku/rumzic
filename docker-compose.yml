@@ -22,5 +22,38 @@ services:
     #  or on the host, storing the paths as seen by the container:
     #    rumzic scan --db library/media.db --trim "$HOME/Music" --prefix /music "$HOME/Music"
 
+  # Optional: web interface for your tailnet, see README.md. The bot itself doesn't join it.
+  #   docker compose --profile tailscale up -d
+  tailscale:
+    image: tailscale/tailscale:latest
+    profiles: [tailscale]
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file:
+      - path: tailscale.env # TS_AUTHKEY=..., separate from .env as the bot doesn't need it
+        required: false
+    environment:
+      TS_HOSTNAME: rumzic
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true" # only the first login needs the key
+      TS_USERSPACE: "true" # needs no privileges
+      TS_SERVE_CONFIG: /etc/rumzic/serve.json
+    configs:
+      - source: serve
+        target: /etc/rumzic/serve.json
+    volumes:
+      - tailscale:/var/lib/tailscale
+
+configs:
+  serve:
+    # Tailscale replaces TS_CERT_DOMAIN by its full name, such as rumzic.example.ts.net
+    content: |
+      {
+        "TCP": {"443": {"HTTPS": true}},
+        "Web": {"$${TS_CERT_DOMAIN}:443": {"Handlers": {"/": {"Proxy": "http://rumzic:8080"}}}}
+      }
+
 volumes:
   config:
+  tailscale:

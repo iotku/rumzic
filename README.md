@@ -83,6 +83,7 @@ Options are read from flags, the environment, or a `.env` file in the current di
 | `--whitelist`   | `MUMZIC_WHITELIST`   | `whitelist.txt`     | [Allowed URLs](#allowed-urls) |
 | `--web`         | `MUMZIC_WEB`         | `127.0.0.1:8080`    | Address of the [web interface](#web-interface), empty to disable it (Docker: `0.0.0.0:8080`) |
 | `--web-password` | `MUMZIC_WEB_PASSWORD` |                   | Its password, prefer the variable |
+| `--web-host`    | `MUMZIC_WEB_HOST`    |                     | Host name which works without a password, see [Tailscale](#tailscale) |
 |                 | `RUST_LOG`           | `info`              | Log level, e.g. `debug` |
 
 The bot reconnects by itself when it loses the connection, and continues with the interrupted track. It exits with status 0 when
@@ -125,12 +126,39 @@ MUMZIC_WEB_PASSWORD='password'
 
 In Docker change `ports` in `docker-compose.yml` instead of `MUMZIC_WEB`. Browsers ask for a user name too, which can be anything.
 The connection isn't encrypted, so use a reverse proxy with HTTPS over the internet. A host name instead of an IP address
-only works together with a password. `MUMZIC_WEB=` disables the web interface.
+only works together with a password, or if it's set as `MUMZIC_WEB_HOST`. `MUMZIC_WEB=` disables the web interface.
 
 > [!WARNING]
 > Without a password, everybody who can reach the address controls the bot.
 
 Stations are opened by the bot, so whoever can use the web interface can make it connect to any address it can reach.
+
+### Tailscale
+
+`docker-compose.yml` has an optional [Tailscale](https://tailscale.com) service, which offers the web interface to your tailnet with
+HTTPS. No port has to be opened. Only that service joins the tailnet: the bot doesn't, and connects to Mumble as before.
+
+1. In the admin console, enable MagicDNS and HTTPS certificates on the DNS page, then create an auth key which isn't ephemeral.
+2. Put the key into `tailscale.env`:
+   ```bash
+   TS_AUTHKEY=tskey-auth-...
+   ```
+3. Add the full name of the new machine to `.env`. Your tailnet's name is on the DNS page as well:
+   ```bash
+   MUMZIC_WEB_HOST=rumzic.example.ts.net
+   ```
+4. Run `docker compose --profile tailscale up -d` and open `https://rumzic.example.ts.net`. The first visit takes a while, as the
+   certificate is requested then.
+5. Disable key expiry for the machine in the admin console, otherwise it has to log in again after some months.
+
+If the name was already taken the machine is called `rumzic-1` or similar, adjust `MUMZIC_WEB_HOST` to match.
+
+To give others access, share this one machine with them instead of inviting them to your tailnet, so they can't see anything else of it.
+With custom access rules, allow `autogroup:shared` to reach it on port 443. Everybody with access controls the bot. Setting
+`MUMZIC_WEB_PASSWORD` asks for a password in addition.
+
+If the computer running Docker is itself part of a tailnet, containers may be able to reach that through it. Restrict it with the
+access rules if this matters.
 
 ## Local music
 

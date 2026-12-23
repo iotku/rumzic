@@ -35,6 +35,8 @@ pub struct Options {
     pub address: String,
     /// Any user name is accepted together with it
     pub password: Option<String>,
+    /// Host name which may be used without a password, besides localhost
+    pub host: Option<String>,
 }
 
 /// Runs until aborted. Problems are logged, as the bot is still useful without this.
@@ -48,12 +50,12 @@ pub async fn serve(options: Options, dependencies: Dependencies) {
     if !address.ip().is_loopback() && options.password.is_none() {
         tracing::warn!("The web interface has no password, so anyone who can reach {address} may control the bot");
     }
-    if let Err(error) = axum::serve(listener, router(dependencies, options.password)).await {
+    if let Err(error) = axum::serve(listener, router(dependencies, options.password, options.host)).await {
         tracing::error!("Web interface: {error}");
     }
 }
 
-fn router(dependencies: Dependencies, password: Option<String>) -> Router {
+fn router(dependencies: Dependencies, password: Option<String>, host: Option<String>) -> Router {
     Router::new()
         .route("/", get(|| file("text/html", include_str!("static/index.html"))))
         .route(
@@ -86,7 +88,7 @@ fn router(dependencies: Dependencies, password: Option<String>) -> Router {
         .route("/api/stations", get(api::stations).post(api::add_station))
         .route("/api/stations/remove", post(api::remove_station))
         .route("/api/stations/play", post(api::play_station))
-        .layer(from_fn_with_state(Arc::new(Guard::new(password)), guard::check))
+        .layer(from_fn_with_state(Arc::new(Guard::new(password, host)), guard::check))
         .with_state(dependencies)
 }
 

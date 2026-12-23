@@ -68,6 +68,9 @@ struct RunArgs {
     /// Password for the web interface. Prefer the environment variable, as other users can see arguments.
     #[arg(long, env = "MUMZIC_WEB_PASSWORD", hide_env_values = true)]
     web_password: Option<String>,
+    /// Host name under which the web interface may be used without a password, such as that of a reverse proxy
+    #[arg(long, env = "MUMZIC_WEB_HOST", value_parser = parse_host)]
+    web_host: Option<String>,
 }
 
 #[derive(Args)]
@@ -147,6 +150,7 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
         web: non_empty(Some(args.web)).map(|address| web::Options {
             address,
             password: non_empty(args.web_password),
+            host: non_empty(args.web_host),
         }),
     };
     let runtime = tokio::runtime::Runtime::new()?;
@@ -154,6 +158,13 @@ fn run(args: RunArgs) -> anyhow::Result<()> {
     // Don't wait for lookups or artwork which nobody is interested in anymore
     runtime.shutdown_background();
     result
+}
+
+fn parse_host(text: &str) -> Result<String, String> {
+    if text.contains(['/', ':']) {
+        return Err("only the name is needed, without https:// or a port".into());
+    }
+    Ok(text.into())
 }
 
 fn parse_fingerprint(text: &str) -> anyhow::Result<[u8; 32]> {
@@ -187,6 +198,14 @@ fn scan(args: ScanArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts() {
+        assert_eq!(parse_host("music.example").unwrap(), "music.example");
+        assert_eq!(parse_host("").unwrap(), "");
+        assert!(parse_host("https://music.example").is_err());
+        assert!(parse_host("music.example:443").is_err());
+    }
 
     #[test]
     fn fingerprints() {

@@ -28,12 +28,15 @@ const HEADERS: [(HeaderName, &str); 4] = [
 pub struct Guard {
     /// Hashed, so that comparing them always takes the same time
     password: Option<[u8; 32]>,
+    /// Name of a reverse proxy in front of us
+    host: Option<String>,
 }
 
 impl Guard {
-    pub fn new(password: Option<String>) -> Guard {
+    pub fn new(password: Option<String>, host: Option<String>) -> Guard {
         Guard {
             password: password.map(|password| Sha256::digest(password).into()),
+            host,
         }
     }
 
@@ -62,7 +65,8 @@ impl Guard {
             return false;
         };
         let address = host.trim_start_matches('[').trim_end_matches(']');
-        host.eq_ignore_ascii_case("localhost") || address.parse::<IpAddr>().is_ok()
+        let is_ours = self.host.as_ref().is_some_and(|ours| host.eq_ignore_ascii_case(ours));
+        is_ours || host.eq_ignore_ascii_case("localhost") || address.parse::<IpAddr>().is_ok()
     }
 }
 
@@ -88,7 +92,7 @@ pub async fn check(State(guard): State<Arc<Guard>>, request: Request, next: Next
     let is_read = matches!(*request.method(), Method::GET | Method::HEAD);
 
     let mut response = if !guard.is_known_host(host.as_ref()) {
-        let message = "Without a password, this is only available by IP address or as localhost";
+        let message = "Without a password, this is only available by IP address, as localhost, or as MUMZIC_WEB_HOST";
         (StatusCode::FORBIDDEN, message).into_response()
     } else if !guard.is_authorized(headers) {
         if headers.contains_key(header::AUTHORIZATION) {
