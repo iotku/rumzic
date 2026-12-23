@@ -79,6 +79,12 @@ impl Drop for Bot {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        if std::thread::panicking() {
+            eprintln!(
+                "log of the bot:\n{}",
+                std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+            );
+        }
     }
 }
 
@@ -639,8 +645,11 @@ async fn web_interface_and_preloading() {
     let station = format!("http://{}/live", listener.local_addr().unwrap());
     let audio = std::fs::read(dir.path().join("music/b.flac")).unwrap();
     tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut connection, _) = listener.accept().await.unwrap();
+        // Clients don't accept a response to a request they haven't sent yet
+        let mut request = [0; 4096];
+        assert!(connection.read(&mut request).await.unwrap() > 0);
         connection
             .write_all(b"HTTP/1.1 200 OK\r\nicy-metaint: 8000\r\n\r\n")
             .await
@@ -651,9 +660,11 @@ async fn web_interface_and_preloading() {
             data.push(2);
             data.extend_from_slice(title.as_bytes());
             if connection.write_all(&data).await.is_err() {
-                break;
+                return;
             }
         }
+        // Stations don't end
+        let _ = connection.read(&mut request).await;
     });
     user.clear();
     let new = serde_json::json!({"name": "Local", "url": station});
