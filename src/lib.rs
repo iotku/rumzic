@@ -1,5 +1,6 @@
 //! A music bot for Mumble servers. See `CONTRACTS.md` for how the modules fit together.
 
+pub mod app;
 pub mod audio;
 pub mod chat;
 pub mod library;

@@ -1,0 +1,198 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+use rumzic::{app, mumble, scan};
+use tracing_subscriber::EnvFilter;
+
+/// A music bot for Mumble servers. Options are also read from the environment and a .env file.
+#[derive(Parser)]
+#[command(version, args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Connect to a server and wait for commands (default)
+    Run(RunArgs),
+    /// Create or update the database of local tracks. Safe to use while the bot is running.
+    Scan(ScanArgs),
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Address of the Mumble server
+    #[arg(long, env = "MUMZIC_SERVER", default_value = "localhost:64738")]
+    server: String,
+    #[arg(long, env = "MUMZIC_USER", default_value = "rumzic")]
+    username: String,
+    /// Server password, or the user's one. Prefer the environment variable, as other users can see arguments.
+    #[arg(long, env = "MUMZIC_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// Client certificate (PEM)
+    #[arg(long, env = "MUMZIC_CERTIFICATE")]
+    certificate: Option<PathBuf>,
+    /// Key of the client certificate (PEM), unless it's in the same file
+    #[arg(long, env = "MUMZIC_KEY")]
+    key: Option<PathBuf>,
+    /// Accept any server certificate
+    #[arg(long, env = "MUMZIC_INSECURE", value_parser = clap::builder::FalseyValueParser::new(), num_args = 0..=1,
+          require_equals = true, default_value = "false", default_missing_value = "true")]
+    insecure: bool,
+    /// Only accept the server certificate with this SHA-256 fingerprint
+    #[arg(long, env = "MUMZIC_CERT_SHA256")]
+    cert_sha256: Option<String>,
+    /// Where config.db and playlists are kept
+    #[arg(long, env = "MUMZIC_DATA_DIR", default_value = ".")]
+    data_dir: PathBuf,
+    /// Database of local tracks [default: the one in config.db, ./media.db]
+    #[arg(long, env = "MUMZIC_MEDIA_DB")]
+    media_db: Option<PathBuf>,
+    /// List of allowed URLs
+    #[arg(long, env = "MUMZIC_WHITELIST", default_value = "whitelist.txt")]
+    whitelist: PathBuf,
+}
+
+#[derive(Args)]
+struct ScanArgs {
+    /// Directory to search for music
+    root: PathBuf,
+    /// Database to create or update
+    #[arg(long, env = "MUMZIC_MEDIA_DB", default_value = "media.db")]
+    db: PathBuf,
+    /// Remove this from the beginning of paths. With /mnt, /mnt/Music becomes /Music
+    #[arg(long, default_value = "")]
+    trim: String,
+    /// Add this to the beginning of paths. With /nas, /Music becomes /nas/Music
+    #[arg(long, default_value = "")]
+    prefix: String,
+}
+
+fn main() -> ExitCode {
+    let dotenv = dotenvy::dotenv();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_writer(std::io::stderr)
+        .init();
+    match dotenv {
+        Err(error) if !error.not_found() => tracing::warn!("ignoring .env: {error}"),
+        _ => {}
+    }
+
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Some(Command::Scan(args)) => scan(args),
+        Some(Command::Run(args)) => run(args),
+        None => run(cli.run),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Docker passes variables without a value as empty ones
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+fn non_empty_path(value: Option<PathBuf>) -> Option<PathBuf> {
+    value.filter(|value| value != Path::new(""))
+}
+
+fn run(args: RunArgs) -> anyhow::Result<()> {
+    let verification = match non_empty(args.cert_sha256) {
+        Some(fingerprint) => mumble::Verification::Pinned(parse_fingerprint(&fingerprint)?),
+        None if args.insecure => mumble::Verification::Insecure,
+        None => mumble::Verification::System,
+    };
+    let options = app::Options {
+        connection: mumble::Options {
+            server: args.server,
+            username: args.username,
+            password: non_empty(args.password),
+            certificate: non_empty_path(args.certificate),
+            key: non_empty_path(args.key),
+            verification,
+        },
+        data_dir: args.data_dir,
+        media_db: non_empty_path(args.media_db),
+        whitelist: args.whitelist,
+    };
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(app::run(options));
+    // Don't wait for lookups or artwork which nobody is interested in anymore
+    runtime.shutdown_background();
+    result
+}
+
+fn parse_fingerprint(text: &str) -> anyhow::Result<[u8; 32]> {
+    let digits: Vec<u8> = text
+        .chars()
+        .filter(|c| !matches!(c, ':' | ' '))
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .context("the certificate fingerprint must be hexadecimal")?;
+    if digits.len() != 64 {
+        bail!("the certificate fingerprint must be a SHA-256 hash with 64 digits");
+    }
+    Ok(std::array::from_fn(|i| digits[i * 2] << 4 | digits[i * 2 + 1]))
+}
+
+fn scan(args: ScanArgs) -> anyhow::Result<()> {
+    let options = scan::Options {
+        root: args.root,
+        db: args.db,
+        trim: args.trim,
+        prefix: args.prefix,
+    };
+    let summary = scan::run(&options, &mut |line| println!("{line}"))?;
+    println!(
+        "Added: {} Error: {} Removed: {} Total: {}",
+        summary.added, summary.errors, summary.removed, summary.total
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprints() {
+        let plain = "00ff".repeat(16);
+        let expected: [u8; 32] = std::array::from_fn(|i| if i % 2 == 0 { 0 } else { 255 });
+        assert_eq!(parse_fingerprint(&plain).unwrap(), expected);
+        let colons = vec!["00:FF"; 16].join(":");
+        assert_eq!(parse_fingerprint(&colons).unwrap(), expected);
+        assert!(parse_fingerprint("00ff").is_err());
+        assert!(parse_fingerprint(&"0g".repeat(32)).is_err());
+        assert!(parse_fingerprint(&"é".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn command_line() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+
+        assert!(Cli::parse_from(["rumzic", "--insecure"]).run.insecure);
+        assert!(!Cli::parse_from(["rumzic"]).run.insecure);
+        let Some(Command::Run(args)) = Cli::parse_from(["rumzic", "run", "--server", "example.com"]).command else {
+            panic!("expected run");
+        };
+        assert_eq!(args.server, "example.com");
+        let Some(Command::Scan(args)) = Cli::parse_from(["rumzic", "scan", "--trim", "/mnt", "/mnt/Music"]).command
+        else {
+            panic!("expected scan");
+        };
+        assert_eq!((args.trim.as_str(), args.root), ("/mnt", PathBuf::from("/mnt/Music")));
+    }
+}

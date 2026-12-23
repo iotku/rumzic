@@ -104,19 +104,7 @@ impl Drop for TestClient {
 
 impl TestClient {
     pub async fn connect(address: &str, name: &str, password: &str) -> TestClient {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(insecure::AcceptAll))
-            .with_no_client_auth();
-        let tcp = TcpStream::connect(address).await.expect("test server is not running");
-        tcp.set_nodelay(true).unwrap();
-        let tls = TlsConnector::from(Arc::new(config))
-            .connect("mumble.test".try_into().unwrap(), tcp)
-            .await
-            .unwrap();
+        let tls = open(address).await.expect("test server is not running");
         let (sink, mut stream) = Framed::new(tls, RawControlCodec).split();
         let sink = Arc::new(Mutex::new(sink));
 
@@ -222,6 +210,29 @@ impl TestClient {
         state.voice.clear();
         state.denied.clear();
     }
+}
+
+async fn open(address: &str) -> std::io::Result<TlsStream<TcpStream>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(insecure::AcceptAll))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(address).await?;
+    tcp.set_nodelay(true)?;
+    TlsConnector::from(Arc::new(config))
+        .connect("mumble.test".try_into().unwrap(), tcp)
+        .await
+}
+
+/// Whether there's a server which completes a TLS handshake
+pub async fn is_ready(address: &str) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), open(address)).await,
+        Ok(Ok(_))
+    )
 }
 
 async fn send(sink: &Mutex<Sink>, message: impl Into<ControlPacket<Serverbound>>) {

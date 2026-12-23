@@ -121,6 +121,11 @@ impl Client {
         todo!()
     }
 
+    /// Like `channel_path`, but remembers the last one after losing the connection. None if never connected.
+    pub fn last_channel_path(&self) -> Option<Vec<String>> {
+        todo!()
+    }
+
     /// Asks to be moved to the channel with this path. Returns false if there is none.
     pub fn join(&self, _path: &[String]) -> bool {
         todo!()
