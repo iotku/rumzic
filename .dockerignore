@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+.worktrees
+.DS_Store
+.env
+target/
+tests/
+doc/
+*.md
+docker-compose.yml
+Dockerfile
+*.db*
+*.pem
+*.pkcs12
+playlists/
+library/
