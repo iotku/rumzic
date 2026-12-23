@@ -175,7 +175,8 @@ or immediately with the `reload` command.
 
 ### In Docker
 
-Run `mkdir library`, then uncomment the volumes in `docker-compose.yml` and run `docker compose up -d`. To scan your music:
+Run `mkdir library`, then uncomment the volumes in `docker-compose.yml`. Music is expected in `/srv/music`, set `MUSIC_DIR` in `.env` if
+it's elsewhere. Run `docker compose up -d`, then scan your music:
 
 ```bash
 docker compose exec rumzic rumzic scan --db /library/media.db /music
@@ -189,7 +190,7 @@ The bot runs as user 1000, which has to be able to read your music and, for the 
 If you scan on the host instead, the paths need to be changed to those inside of the container:
 
 ```bash
-rumzic scan --db library/media.db --trim "$HOME/Music" --prefix /music "$HOME/Music"
+rumzic scan --db library/media.db --trim /srv/music --prefix /music /srv/music
 ```
 
 ## Migrating from mumzic

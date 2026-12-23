@@ -15,12 +15,12 @@ services:
       - config:/config # config.db, playlists and radio stations
     #  Local files: `mkdir library` BEFORE uncommenting these, otherwise Docker creates it owned by root
     #  - ./library:/library # contains media.db. Mount the directory, not the file, or the bot won't notice updates
-    #  - "${HOME}/Music:/music:ro"
+    #  - "${MUSIC_DIR:-/srv/music}:/music:ro" # set MUSIC_DIR in .env if your music is elsewhere
     #
     #  Create or update media.db, which is safe while the bot is running:
     #    docker compose exec rumzic rumzic scan --db /library/media.db /music
     #  or on the host, storing the paths as seen by the container:
-    #    rumzic scan --db library/media.db --trim "$HOME/Music" --prefix /music "$HOME/Music"
+    #    rumzic scan --db library/media.db --trim /srv/music --prefix /music /srv/music
 
   # Optional: web interface for your tailnet, see README.md. The bot itself doesn't join it.
   #   docker compose --profile tailscale up -d
