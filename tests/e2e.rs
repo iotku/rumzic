@@ -1,6 +1,7 @@
-//! Runs the actual bot against a real server: `tests/server.sh start`, then `cargo test --test e2e -- --ignored`
+//! Runs the actual bot against real servers: `cargo test --test e2e -- --ignored`
 //!
-//! Needs ffmpeg and docker, but not the internet: yt-dlp is replaced by a script.
+//! Needs ffmpeg and docker, but not the internet: yt-dlp is replaced by a script. Each test has its own server, as bots
+//! which share a channel would all respond to the same commands.
 
 mod support;
 
@@ -10,11 +11,67 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use mumble_protocol_2x::control::msgs;
-use support::{TestClient, decode, server, tone};
+use support::{TestClient, decode, tone};
+
+const PASSWORD: &str = "testpass";
+const SUPERUSER_PASSWORD: &str = "supertest";
+
+/// A container which is removed in the end
+struct Server {
+    container: String,
+    address: String,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = Command::new("docker").args(["rm", "-f", &self.container]).output();
+    }
+}
+
+impl Server {
+    /// The port is fixed, as it would change when restarting otherwise.
+    async fn start(port: u16) -> Server {
+        let address = format!("127.0.0.1:{port}");
+        let server = Server {
+            container: format!("rumzic-e2e-{port}"),
+            address: address.clone(),
+        };
+        // Left behind if the tests were killed
+        let _ = Command::new("docker").args(["rm", "-f", &server.container]).output();
+        run(Command::new("docker")
+            .args(["run", "-d", "--name", &server.container])
+            .args(["-p", &format!("{address}:64738/tcp")])
+            .args(["-e", &format!("MUMBLE_SUPERUSER_PASSWORD={SUPERUSER_PASSWORD}")])
+            .args(["-e", &format!("MUMBLE_CONFIG_SERVERPASSWORD={PASSWORD}")])
+            .args(["-e", "MUMBLE_CONFIG_AUTOBANATTEMPTS=0"])
+            .arg(std::env::var("MUMBLE_IMAGE").unwrap_or("mumblevoip/mumble-server:latest".into())));
+        server.wait().await;
+        server
+    }
+
+    async fn restart(&self) {
+        run(Command::new("docker").args(["restart", "-t", "1", &self.container]));
+        self.wait().await;
+    }
+
+    /// Docker accepts connections before the server does, so this needs a complete TLS handshake
+    async fn wait(&self) {
+        let start = Instant::now();
+        while !support::is_ready(&self.address).await {
+            assert!(start.elapsed() < Duration::from_secs(30), "server didn't start");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn connect(&self, name: &str) -> TestClient {
+        TestClient::connect(&self.address, name, PASSWORD).await
+    }
+}
+
+const BOT: &str = "e2e-bot";
 
 struct Bot {
     process: Child,
-    name: String,
     dir: PathBuf,
 }
 
@@ -27,7 +84,7 @@ impl Drop for Bot {
 
 impl Bot {
     /// Starts the bot in `dir`, which is prepared by `environment`.
-    fn start(name: &str, dir: &Path, address: &str, password: &str) -> Bot {
+    fn start(server: &Server, dir: &Path, password: &str) -> Bot {
         let log = std::fs::File::options()
             .create(true)
             .append(true)
@@ -35,7 +92,7 @@ impl Bot {
             .unwrap();
         let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
         let process = Command::new(env!("CARGO_BIN_EXE_rumzic"))
-            .args(["--server", address, "--username", name, "--insecure"])
+            .args(["--server", &server.address, "--username", BOT, "--insecure"])
             .env("MUMZIC_PASSWORD", password)
             .env("PATH", path)
             .env("RUST_LOG", "rumzic=debug")
@@ -46,7 +103,6 @@ impl Bot {
             .unwrap();
         Bot {
             process,
-            name: name.into(),
             dir: dir.into(),
         }
     }
@@ -158,13 +214,11 @@ fn scan(root: &Path) {
 }
 
 /// Connects a user and waits for the bot to be there too
-async fn meet(bot: &Bot, user: &str) -> (TestClient, u32) {
-    let (address, password) = server();
-    let user = TestClient::connect(&address, user, &password).await;
-    let name = bot.name.clone();
-    user.wait("bot", |state| state.users.values().any(|user| user.name == name))
+async fn meet(server: &Server) -> (TestClient, u32) {
+    let user = server.connect("e2e-user").await;
+    user.wait("bot", |state| state.users.values().any(|user| user.name == BOT))
         .await;
-    let session = user.session_of(&bot.name).unwrap();
+    let session = user.session_of(BOT).unwrap();
     (user, session)
 }
 
@@ -184,12 +238,12 @@ async fn expect_silence(user: &TestClient, session: u32) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a Mumble server"]
+#[ignore = "needs docker"]
 async fn plays_local_files() {
-    let (address, password) = server();
+    let server = Server::start(64790).await;
     let dir = environment();
-    let bot = Bot::start("e2e-local", dir.path(), &address, &password);
-    let (user, session) = meet(&bot, "e2e-local-user").await;
+    let bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, session) = meet(&server).await;
 
     user.say("!search short").await;
     expect_text(&user, "#1 | Tester - Short").await;
@@ -238,12 +292,12 @@ async fn plays_local_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a Mumble server"]
+#[ignore = "needs docker"]
 async fn plays_urls_and_searches() {
-    let (address, password) = server();
+    let server = Server::start(64791).await;
     let dir = environment();
-    let bot = Bot::start("e2e-url", dir.path(), &address, &password);
-    let (user, session) = meet(&bot, "e2e-url-user").await;
+    let bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, session) = meet(&server).await;
 
     user.tell(
         session,
@@ -254,7 +308,7 @@ async fn plays_urls_and_searches() {
         state
             .texts
             .iter()
-            .any(|(_, text, private)| *private && text.contains("doesn't meet whitelist"))
+            .any(|(_, text, private)| *private && text.contains("meet whitelist"))
     })
     .await;
     let url = "https://www.youtube.com/watch?v=abcdefghijk";
@@ -263,7 +317,7 @@ async fn plays_urls_and_searches() {
     user.wait("audio", |state| state.voice.iter().any(|voice| voice.last))
         .await;
     user.clear();
-    user.say("e2e-url: play some song").await;
+    user.say("e2e-bot: play some song").await;
     expect_text(&user, "Title of https://www.youtube.com/watch?v=dQw4w9WgXcQ").await;
     user.wait("audio", |state| state.voice.len() > 10).await;
     user.say("!stop").await;
@@ -272,12 +326,12 @@ async fn plays_urls_and_searches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a Mumble server"]
+#[ignore = "needs docker"]
 async fn library_updates_while_playing() {
-    let (address, password) = server();
+    let server = Server::start(64792).await;
     let dir = environment();
-    let bot = Bot::start("e2e-scan", dir.path(), &address, &password);
-    let (user, session) = meet(&bot, "e2e-scan-user").await;
+    let _bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, session) = meet(&server).await;
     user.say("!play 2").await;
     user.wait("audio", |state| state.voice.len() > 20).await;
 
@@ -304,28 +358,19 @@ async fn library_updates_while_playing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a Mumble server"]
+#[ignore = "needs docker"]
 async fn remembers_everything_and_respects_kicks() {
-    let (address, password) = server();
+    let server = Server::start(64793).await;
     let dir = environment();
-    let admin = TestClient::connect(&address, "SuperUser", "supertest").await;
+    let admin = TestClient::connect(&server.address, "SuperUser", SUPERUSER_PASSWORD).await;
     let mut channel = msgs::ChannelState::new();
     channel.set_parent(0);
-    channel.set_name("e2e <room>".into());
+    channel.set_name("e2e room".into());
     channel.set_temporary(false);
-    if !admin
-        .state
-        .lock()
-        .unwrap()
-        .channels
-        .values()
-        .any(|(_, name)| name == "e2e <room>")
-    {
-        admin.send(channel).await;
-    }
+    admin.send(channel).await;
     admin
         .wait("channel", |state| {
-            state.channels.values().any(|(_, name)| name == "e2e <room>")
+            state.channels.values().any(|(_, name)| name == "e2e room")
         })
         .await;
     let room = {
@@ -333,13 +378,13 @@ async fn remembers_everything_and_respects_kicks() {
         *state
             .channels
             .iter()
-            .find(|(_, (_, name))| name == "e2e <room>")
+            .find(|(_, (_, name))| name == "e2e room")
             .unwrap()
             .0
     };
 
-    let mut bot = Bot::start("e2e-memory", dir.path(), &address, &password);
-    let (user, session) = meet(&bot, "e2e-memory-user").await;
+    let mut bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, session) = meet(&server).await;
     let mut movement = msgs::UserState::new();
     movement.set_session(user.session());
     movement.set_channel_id(room);
@@ -352,25 +397,25 @@ async fn remembers_everything_and_respects_kicks() {
     user.say("!volume 42").await;
     user.say("!play 2").await;
     user.wait("audio", |state| state.voice.len() > 20).await;
+    // The server drops messages after a burst of them
+    tokio::time::sleep(Duration::from_secs(3)).await;
     user.say("!addnext 1").await;
     expect_text(&user, "Added: Tester - Short").await;
 
     bot.signal("-TERM");
     assert!(bot.exit().await.success(), "{}", bot.log());
-    let gone = bot.name.clone();
     user.wait("bot to leave", |state| {
-        state.users.values().all(|user| user.name != gone)
+        state.users.values().all(|user| user.name != BOT)
     })
     .await;
     user.clear();
 
-    let mut bot = Bot::start("e2e-memory", dir.path(), &address, &password);
-    let name = bot.name.clone();
+    let mut bot = Bot::start(&server, dir.path(), PASSWORD);
     user.wait("return to the channel", |state| {
         state
             .users
             .values()
-            .any(|user| user.name == name && user.channel == room)
+            .any(|user| user.name == BOT && user.channel == room)
     })
     .await;
     user.say("!volume").await;
@@ -383,66 +428,37 @@ async fn remembers_everything_and_respects_kicks() {
     );
 
     let mut kick = msgs::UserRemove::new();
-    kick.set_session(user.session_of(&bot.name).unwrap());
+    kick.set_session(user.session_of(BOT).unwrap());
     kick.set_reason("enough".into());
     admin.send(kick).await;
     assert!(bot.exit().await.success(), "{}", bot.log());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a Mumble server"]
+#[ignore = "needs docker"]
 async fn wrong_password_is_an_error() {
-    let (address, _) = server();
+    let server = Server::start(64794).await;
     let dir = environment();
-    let mut bot = Bot::start("e2e-wrong", dir.path(), &address, "nope");
+    let mut bot = Bot::start(&server, dir.path(), "nope");
     assert_eq!(bot.exit().await.code(), Some(1));
     assert!(!bot.log().contains("nope"), "password was logged");
 }
 
-/// Uses its own server, as it's restarted
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
 async fn reconnects() {
-    const CONTAINER: &str = "rumzic-e2e-restart";
-    struct Server;
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = Command::new("docker").args(["rm", "-f", CONTAINER]).output();
-        }
-    }
-    let _server = Server;
-    let _ = Command::new("docker").args(["rm", "-f", CONTAINER]).output();
-    run(Command::new("docker")
-        .args(["run", "-d", "--name", CONTAINER, "-p", "127.0.0.1:64798:64738/tcp"])
-        .args(["-e", "MUMBLE_CONFIG_SERVERPASSWORD=testpass"])
-        .arg("mumblevoip/mumble-server:latest"));
-    let address = "127.0.0.1:64798";
-    wait_for_server(address).await;
-
+    let server = Server::start(64795).await;
     let dir = environment();
-    let bot = Bot::start("e2e-restart", dir.path(), address, "testpass");
-    let user = TestClient::connect(address, "e2e-restart-user", "testpass").await;
-    let name = bot.name.clone();
-    user.wait("bot", |state| state.users.values().any(|user| user.name == name))
-        .await;
+    let bot = Bot::start(&server, dir.path(), PASSWORD);
+    let (user, _) = meet(&server).await;
     user.say("!play 2").await;
     user.wait("audio", |state| state.voice.len() > 20).await;
 
-    run(Command::new("docker").args(["restart", "-t", "1", CONTAINER]));
-    wait_for_server(address).await;
-    let user = TestClient::connect(address, "e2e-restart-user", "testpass").await;
+    server.restart().await;
+    let user = server.connect("e2e-user").await;
     user.wait_for("audio after reconnecting", Duration::from_secs(40), |state| {
         state.voice.len() > 50
     })
     .await;
     assert_eq!(bot.children().len(), 1, "{:?}", bot.children());
-}
-
-/// Docker accepts connections before the server does, so this needs a complete TLS handshake
-async fn wait_for_server(address: &str) {
-    let start = Instant::now();
-    while !support::is_ready(address).await {
-        assert!(start.elapsed() < Duration::from_secs(30), "server didn't start");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
 }

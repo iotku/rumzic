@@ -31,11 +31,14 @@ async fn stereo_opus_is_forwarded() {
     }
 
     receiver
-        .wait("last packet", |state| state.voice.iter().any(|v| v.last))
+        .wait("last packet", |state| {
+            state.voice.iter().any(|v| v.sender == sender_session && v.last)
+        })
         .await;
-    let voice = receiver.state.lock().unwrap().voice.clone();
+    // Other tests may use the same server
+    let mut voice = receiver.state.lock().unwrap().voice.clone();
+    voice.retain(|v| v.sender == sender_session);
     assert_eq!(voice.len(), 100, "packets were lost");
-    assert!(voice.iter().all(|v| v.sender == sender_session));
     assert!(voice.windows(2).all(|w| w[1].sequence == w[0].sequence + 2));
     let pcm = decode(&voice);
     let pcm = &pcm[9600..];

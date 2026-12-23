@@ -152,6 +152,8 @@ impl Bot {
         let mut was_connected = false;
         loop {
             let mut connected_at = None;
+            // Once connected, this would be the server's default channel
+            let channel = self.settings.channel_path();
             let client = self.client.clone();
             let mut session = tokio::spawn(async move { client.run(CONNECT_TIMEOUT).await });
             let reason = loop {
@@ -168,7 +170,7 @@ impl Bot {
                         if event == Event::Connected {
                             connected_at = Some(Instant::now());
                         }
-                        self.handle(event).await;
+                        self.handle(event, channel.as_deref()).await;
                     }
                     reason = &mut session => break reason?,
                 }
@@ -199,12 +201,12 @@ impl Bot {
         }
     }
 
-    async fn handle(&self, event: Event) {
+    async fn handle(&self, event: Event, channel: Option<&[String]>) {
         match event {
             Event::Connected => {
                 tracing::info!("Connected to {}", self.hostname);
-                if let Some(path) = self.settings.channel_path()
-                    && !self.client.join(&path)
+                if let Some(path) = channel
+                    && !self.client.join(path)
                 {
                     tracing::warn!("The previous channel is gone: {}", path.join("/"));
                 }
@@ -287,7 +289,7 @@ struct Settings {
 }
 
 impl Settings {
-    /// The channel the bot is in, or was in before it lost the connection.
+    /// Where to go after connecting: the channel from before losing the connection, or else before the last shutdown.
     fn channel_path(&self) -> Option<Vec<String>> {
         self.client
             .last_channel_path()
