@@ -38,7 +38,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 sha1 = "0.10"
